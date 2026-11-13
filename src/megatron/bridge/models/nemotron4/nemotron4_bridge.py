@@ -334,7 +334,13 @@ class Nemotron4Bridge(MegatronModelBridge):
     # refuses to construct without OpenCV, so ``AutoProcessor`` cannot be instantiated in
     # OpenCV-free conversion environments and the processor's own ``save_pretrained`` never
     # runs; copy its config verbatim instead so the exported directory loads as a VLM.
-    ADDITIONAL_FILE_PATTERNS = ["processor_config.json", "preprocessor_config.json"]
+    # Preserve the inference parsers even when trust_remote_code is disabled.
+    ADDITIONAL_FILE_PATTERNS = [
+        "processor_config.json",
+        "preprocessor_config.json",
+        "nemotron4_reasoning_parser.py",
+        "nemotron4_tool_parser_plugin.py",
+    ]
 
     # Options of the HF weight import; they never reach an exported HF config. Set them with
     # ``configure_video_patch_import``. ``temporal_ckpt_compat``: derive a missing ``model.video_patch_conv``
