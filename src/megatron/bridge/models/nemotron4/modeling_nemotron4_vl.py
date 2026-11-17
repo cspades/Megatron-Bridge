@@ -241,7 +241,7 @@ class Nemotron4MIMOLanguageModel(_WithoutTEExtraState, HybridModel):
                 keep_in_fp32
                 or getattr(tensor, "is_residual_map_parameter", False)
                 or getattr(tensor, "is_wide_residual_retention_parameter", False)
-                or name.endswith((".A_log", ".expert_bias", ".qb_bin_bounds"))
+                or name.endswith((".A_log", ".dt_bias", ".expert_bias", ".qb_bin_bounds"))
             ):
                 grad = tensor.grad.detach() if tensor.grad is not None else None
                 retained.append((name, isinstance(tensor, torch.nn.Parameter), tensor.detach(), grad, keep_in_fp32))

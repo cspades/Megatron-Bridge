@@ -54,6 +54,7 @@ def test_dtype_cast_preserves_fp32_control_state(dtype):
     original = torch.tensor([0.1234567, -0.7654321], dtype=torch.float32)
     model.block.weight = torch.nn.Parameter(original.clone())
     model.block.A_log = torch.nn.Parameter(original.clone())
+    model.block.dt_bias = torch.nn.Parameter(original.clone())
     model.block.logit = torch.nn.Parameter(original.clone())
     model.block.logit.is_residual_map_parameter = True
     model.block.retention_logit = torch.nn.Parameter(original.clone())
@@ -204,10 +205,11 @@ def test_rejects_language_tp(monkeypatch):
 
 
 def test_export_restores_fp32_for_hf_strict_fp32_state(monkeypatch):
-    """HF keeps controllers, A_log and the router correction bias in FP32; export must too."""
+    """HF keeps controllers, A_log, dt_bias and the router correction bias in FP32; export must too."""
     bridge, _ = _source(monkeypatch, 2)
     converted = {
         "model.language_model.layers.0.mixer.A_log": torch.ones(4, dtype=torch.bfloat16),
+        "model.language_model.layers.0.mixer.dt_bias": torch.ones(4, dtype=torch.bfloat16),
         "model.language_model.layers.0.residual_connection.read_logit": torch.ones(3, dtype=torch.bfloat16),
         "model.language_model.layers.0.shortcut_read.logit": torch.ones(3, dtype=torch.bfloat16),
         "model.language_model.residual_readout.logit": torch.ones(3, dtype=torch.bfloat16),
@@ -219,6 +221,7 @@ def test_export_restores_fp32_for_hf_strict_fp32_state(monkeypatch):
     fp32 = {name for name, tensor in out.items() if tensor.dtype == torch.float32}
     assert fp32 == {
         "model.language_model.layers.0.mixer.A_log",
+        "model.language_model.layers.0.mixer.dt_bias",
         "model.language_model.layers.0.residual_connection.read_logit",
         "model.language_model.layers.0.shortcut_read.logit",
         "model.language_model.residual_readout.logit",
