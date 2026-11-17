@@ -293,7 +293,15 @@ _warned_dropped_megatron_state: set[str] = set()
 
 # Mirrors ``Nemotron4PreTrainedModel._keep_in_fp32_modules_strict`` in the HF remote code:
 # routing and wide-residual controller state stays FP32 through load and dtype casts.
-_HF_FP32_SUFFIXES = ("e_score_correction_bias", "read_logit", "write_logit", "retention_logit", ".logit", "A_log")
+_HF_FP32_SUFFIXES = (
+    "e_score_correction_bias",
+    "read_logit",
+    "write_logit",
+    "retention_logit",
+    ".logit",
+    "A_log",
+    "dt_bias",
+)
 
 
 class _MegatronOnlyStateMapping(MegatronParamMapping[torch.Tensor]):
@@ -458,6 +466,7 @@ class Nemotron4Bridge(MegatronModelBridge):
             temporal_ckpt_compat=self.temporal_ckpt_compat,
             moe_router_qb_bias_space=getattr(text, "moe_router_bias_space", "score"),
             moe_shortcut_disable_mtp=getattr(text, "moe_shortcut_disable_mtp", False),
+            gdp_g_clamp_value=getattr(text, "gdp_g_clamp_value", None),
             **sparse_attention,
         )
 
@@ -584,10 +593,11 @@ class Nemotron4Bridge(MegatronModelBridge):
     ) -> dict[str, torch.Tensor]:
         """Restore FP32 storage for the tensors ``Nemotron4ForConditionalGeneration`` keeps in FP32.
 
-        Megatron trains the wide-residual controllers, GDP ``A_log`` and the router correction
-        bias under its BF16 parameter dtype (``Float16Module``), while the HF model lists them in
-        ``_keep_in_fp32_modules_strict``. Export them as FP32 so the HF checkpoint matches the
-        source layout and the HF model does not re-cast on load.
+        GDP ``A_log`` / ``dt_bias`` and the router correction bias are FP32 in Megatron itself (marked
+        to stay out of ``Float16Module``'s cast, or kept as an FP32 buffer), so a BF16 copy would lose
+        precision. The wide-residual controllers are BF16 parameters that Megatron upcasts before use,
+        so their FP32 export is exact and only saves the HF model a re-cast on load. Export all of them
+        as FP32 to match the HF model's ``_keep_in_fp32_modules_strict``.
         """
         converted = super().maybe_modify_converted_hf_weight(task, converted_weights_dict, hf_state_dict)
         return {
@@ -806,7 +816,6 @@ def _validate_hf_config(hf_config) -> None:
         "text_config.mlp_hidden_act": (text.mlp_hidden_act, "relu2"),
         "text_config.gdp_conv_kernel": (text.gdp_conv_kernel, 4),
         "text_config.gdp_norm_eps": (text.gdp_norm_eps, 1e-5),
-        "text_config.gdp_g_clamp_value": (getattr(text, "gdp_g_clamp_value", None), None),
         "vision_config.hidden_act": (vision.hidden_act, "silu"),
         "vision_config.rope_parameters.rope_theta": (vision.rope_parameters["rope_theta"], 10000.0),
         "projector_hidden_act": (hf_config.projector_hidden_act, "gelu_fast"),
