@@ -17,6 +17,7 @@ import re
 import torch
 
 from megatron.bridge.models.conversion.param_mapping import (
+    _METADATA_ONLY_CONVERSION,
     MegatronParamMapping,
     QKVGMapping,
     QKVMapping,
@@ -198,8 +199,11 @@ class MoeAmaxFanoutMapping(AmaxMapping):
         if self.ep_size == 1:
             return [weight]
 
+        if _METADATA_ONLY_CONVERSION.get() and not weight.is_meta:
+            raise ValueError("Metadata conversion requires a meta tensor")
         gathered_weights = [torch.empty_like(weight) for _ in range(self.ep_size)]
-        torch.distributed.all_gather(gathered_weights, weight, group=self.ep_group)
+        if not _METADATA_ONLY_CONVERSION.get():
+            torch.distributed.all_gather(gathered_weights, weight, group=self.ep_group)
         return gathered_weights
 
     def megatron_to_hf(

@@ -69,6 +69,7 @@ from megatron.bridge.models.conversion.gtp import (
 )
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.models.conversion.param_mapping import (
+    _METADATA_ONLY_CONVERSION,
     LocalHFParam,
     LocalHFParamSpec,
     MegatronParamMapping,
@@ -160,7 +161,7 @@ class HFWeightTuple(NamedTuple):
             exported_tensor = exported_tensor.detach()
             if clone_identity_output and is_identity_output:
                 exported_tensor = exported_tensor.clone().detach()
-            exported_tensor = exported_tensor.cpu() if cpu else exported_tensor
+            exported_tensor = exported_tensor.cpu() if cpu and not _METADATA_ONLY_CONVERSION.get() else exported_tensor
             if megatron_param_names is not None:
                 yield HFSourcedWeightTuple(exported_name, exported_tensor, megatron_param_names)
             else:
@@ -1793,7 +1794,9 @@ class MegatronModelBridge(
 
         # Collect adapter conversion tasks when merge is requested
         adapter_tasks_by_base: Dict[str, List[AdapterWeightConversionTask]] = {}
-        if merge_adapter_weights:
+        # LoRA merging changes values, not the exported base shape/dtype.
+        # Avoid gathering real adapter weights while evaluating metadata.
+        if merge_adapter_weights and not _METADATA_ONLY_CONVERSION.get():
             adapter_tasks_by_base = self.build_adapter_conversion_tasks(unwrapped_model_list)
         materialized_adapter_weights_cache: Dict[str, List[AdapterWeight]] = {}
 
@@ -1810,7 +1813,13 @@ class MegatronModelBridge(
         _grouped_sources: Optional[Dict[str, List[str]]] = {} if with_megatron_names else None
 
         for task in self._with_progress_tracking(megatron_to_hf_tasks, "Converting to HuggingFace", show_progress):
-            if isinstance(task.param_weight, DTensor):
+            if _METADATA_ONLY_CONVERSION.get() and task.param_weight is not None:
+                source = task.param_weight
+                megatron_weights = torch.empty(_get_mapping_shape(source), dtype=source.dtype, device="meta")
+                for attr in ("tensor_model_parallel", "partition_dim", "partition_stride"):
+                    if hasattr(source, attr):
+                        setattr(megatron_weights, attr, getattr(source, attr))
+            elif isinstance(task.param_weight, DTensor):
                 from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
                     uneven_dtensor_to_full_tensor,
                 )
