@@ -15,6 +15,9 @@
 import json
 import re
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Generic, List, Literal, Optional, Tuple, TypeVar, Union, cast
@@ -39,6 +42,24 @@ from megatron.bridge.models.conversion.utils import (
     remove_non_pickleables,
 )
 from megatron.bridge.utils.common_utils import extract_expert_number_from_param
+
+
+_METADATA_ONLY_CONVERSION: ContextVar[bool] = ContextVar("metadata_only_conversion", default=False)
+
+
+@contextmanager
+def metadata_only_conversion() -> Iterator[None]:
+    """Evaluate export layouts on meta tensors without communicating tensor payloads.
+
+    Streaming export creates meta inputs before expanding GTP/DTensor weights.
+    Pipeline configuration/shape objects still follow the normal PP protocol.
+    The context is thread-local and must be exhausted or closed by the caller.
+    """
+    token = _METADATA_ONLY_CONVERSION.set(True)
+    try:
+        yield
+    finally:
+        _METADATA_ONLY_CONVERSION.reset(token)
 
 
 WeightType = TypeVar("WeightType", torch.Tensor, Dict[str, torch.Tensor])
@@ -682,7 +703,9 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
         if tensor is None:
             shape, dtype, tensor_parallel, partition_dim = target_tensor_spec
             # Use CPU by default, unless CUDA is available
-            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            device = torch.device(
+                "meta" if _METADATA_ONLY_CONVERSION.get() else ("cuda" if torch.cuda.is_available() else "cpu")
+            )
             tensor = torch.empty(shape, dtype=dtype, device=device)
             if tensor_parallel is not None:
                 tensor.tensor_model_parallel = tensor_parallel
@@ -693,7 +716,11 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
         # 4.  Broadcast from the source PP rank to all other PP ranks.
         # ------------------------------------------------------------------
         global_src = torch.distributed.get_global_rank(group=self.pp_group, group_rank=src_rank)
-        torch.distributed.broadcast(tensor, src=global_src, group=self.pp_group)
+        if _METADATA_ONLY_CONVERSION.get():
+            if not tensor.is_meta:
+                raise ValueError("Metadata conversion requires a meta tensor")
+        else:
+            torch.distributed.broadcast(tensor, src=global_src, group=self.pp_group)
 
         return tensor
 
@@ -893,8 +920,11 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
         if self.tp_size == 1:
             return [tensor]
 
+        if _METADATA_ONLY_CONVERSION.get() and not tensor.is_meta:
+            raise ValueError("Metadata conversion requires a meta tensor")
         gathered = [torch.empty_like(tensor) for _ in range(self.tp_size)]
-        torch.distributed.all_gather(gathered, tensor, group=self.tp_group)
+        if not _METADATA_ONLY_CONVERSION.get():
+            torch.distributed.all_gather(gathered, tensor, group=self.tp_group)
         return gathered
 
     @staticmethod
@@ -1067,8 +1097,11 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
         )
 
         # Gather weights from all EP ranks
+        if _METADATA_ONLY_CONVERSION.get() and not megatron_weights.is_meta:
+            raise ValueError("Metadata conversion requires a meta tensor")
         gathered_weights = [torch.empty_like(megatron_weights) for _ in range(self.ep_size)]
-        torch.distributed.all_gather(gathered_weights, megatron_weights, group=self.ep_group)
+        if not _METADATA_ONLY_CONVERSION.get():
+            torch.distributed.all_gather(gathered_weights, megatron_weights, group=self.ep_group)
 
         # this should be in the right order because of the all-gather
         weights_dict = {}
@@ -1135,8 +1168,11 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
         )
 
         # Gather weights from all EP ranks
+        if _METADATA_ONLY_CONVERSION.get() and not megatron_weights.is_meta:
+            raise ValueError("Metadata conversion requires a meta tensor")
         gathered_weights = [torch.empty_like(megatron_weights) for _ in range(self.ep_size)]
-        torch.distributed.all_gather(gathered_weights, megatron_weights, group=self.ep_group)
+        if not _METADATA_ONLY_CONVERSION.get():
+            torch.distributed.all_gather(gathered_weights, megatron_weights, group=self.ep_group)
 
         # this should be in the right order because of the all-gather
         weights_dict = {}
