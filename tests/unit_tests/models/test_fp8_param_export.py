@@ -825,6 +825,26 @@ def test_grouped_fc2_native_mxfp8_uses_global_expert_ids(monkeypatch):
     assert all(param.global_weight_shape == (64, 64) for param in projected)
 
 
+def test_grouped_nongated_fc1_native_mxfp8_shards_output_rows(monkeypatch):
+    mapping = FusedExpertMapping(
+        "language_model.decoder.layers.1.moe_layer.mlp.experts.linear_fc1.weight0",
+        "model.language_model.layers.1.moe.experts.up_proj",
+    )
+    monkeypatch.setattr(type(mapping), "tp_size", PropertyMock(return_value=2))
+
+    (projected,) = mapping.local_mxfp8_params(
+        torch.zeros((32, 64), dtype=torch.float8_e4m3fn),
+        torch.zeros((32, 2), dtype=torch.uint8),
+        global_param_name="language_model.decoder.layers.1.moe_layer.mlp.experts.linear_fc1.weight3",
+        megatron_module=SimpleNamespace(),
+    )
+
+    assert projected.name == "model.language_model.layers.1.moe.experts.3.up_proj.weight"
+    assert projected.shard_group == "etp"
+    assert projected.shard_dim == 0
+    assert projected.global_weight_shape == (64, 64)
+
+
 def test_fc1_native_mxfp8_rejects_odd_rows():
     mapping = GatedMLPMapping(
         "decoder.layers.0.mlp.experts.local_experts.0.linear_fc1.weight",

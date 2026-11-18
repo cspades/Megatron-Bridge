@@ -134,6 +134,35 @@ def test_local_hf_param_specs_cover_gated_and_expert_views():
     ]
 
 
+@pytest.mark.parametrize(
+    ("megatron_param", "hf_param", "expected_name"),
+    [
+        pytest.param(
+            "language_model.decoder.layers.1.moe_layer.mlp.experts.linear_fc1.weight5",
+            "model.language_model.layers.1.moe.experts.up_proj",
+            "model.language_model.layers.1.moe.experts.5.up_proj.weight",
+            id="nemotron4-nongated-up",
+        ),
+        pytest.param(
+            "language_model.decoder.layers.1.moe_layer.mlp.experts.linear_fc2.weight5",
+            "model.language_model.layers.1.moe.experts.down_proj",
+            "model.language_model.layers.1.moe.experts.5.down_proj.weight",
+            id="nemotron4-down",
+        ),
+        pytest.param(
+            "decoder.layers.0.mlp.experts.linear_fc2.weight3",
+            "model.layers.0.mlp.experts.down_proj.weight",
+            "model.layers.0.mlp.experts.3.down_proj.weight",
+            id="weight-suffixed-down",
+        ),
+    ],
+)
+def test_fused_expert_local_hf_param_specs_keep_the_projection(megatron_param, hf_param, expected_name):
+    mapping = FusedExpertMapping(megatron_param, hf_param)
+
+    assert [spec.name for spec in mapping.local_hf_param_specs()] == [expected_name]
+
+
 def test_local_hf_param_specs_reject_grouped_or_transformed_views():
     """Mappings that need export transforms must use the normal Bridge path."""
 
