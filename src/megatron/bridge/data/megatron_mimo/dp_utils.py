@@ -136,12 +136,19 @@ def _needs_data_for_module(grid: "HyperCommGrid", module_name: str) -> bool:
     return pp_rank == 0
 
 
+def get_megatron_mimo_sample_group(grid: "HyperCommGrid") -> dist.ProcessGroup:
+    """Return independent sample lanes, excluding TP, CP and GTP sequence shards."""
+    dims = ["gtp_remat", "dp"] if "gtp_remat" in grid.dim_names else ["dp"]
+    return grid.get_pg(dims)
+
+
 def get_megatron_mimo_dp_info(
     megatron_mimo_cfg: "MegatronMIMOParallelismConfig",
     grids: Dict[str, "HyperCommGrid"],
 ) -> Tuple[int, int, bool, str]:
     """Get **module-local** DP rank, size, data-loading flag, and module name.
 
+    DP includes residual DP and independent GTP batch shards, excluding CP peers.
     Returns the DP settings for the module that the current rank participates
     in.  These are used by :func:`slice_batch_for_megatron_mimo` to sub-shard a global
     micro-batch into per-module DP shards.
@@ -163,8 +170,9 @@ def get_megatron_mimo_dp_info(
     if my_grid is None or my_module is None:
         return 0, 1, False, MIMO_LANGUAGE_MODULE_KEY
 
-    dp_rank = my_grid.get_pg(["dp"]).rank()
-    dp_size = my_grid.get_pg(["dp"]).size()
+    sample_group = get_megatron_mimo_sample_group(my_grid)
+    dp_rank = sample_group.rank()
+    dp_size = sample_group.size()
     needs_data = _needs_data_for_module(my_grid, my_module)
     return dp_rank, dp_size, needs_data, my_module
 
@@ -213,11 +221,11 @@ def get_megatron_mimo_sampling_info(
                 "unvalidated combination, so it is conservatively rejected."
             )
         # Disjoint reads: each rank's sampler emits only its module-local DP shard.
-        dp_pg = my_grid.get_pg(["dp"])
-        if dp_pg.size() != module_parallelism.data_parallel_size:
+        dp_pg = get_megatron_mimo_sample_group(my_grid)
+        if dp_pg.size() != module_parallelism.batch_parallel_size:
             raise RuntimeError(
                 f"MegatronMIMO scalable_dp expected module {my_module!r} data-parallel size "
-                f"{module_parallelism.data_parallel_size}, but its base DP group has size {dp_pg.size()}."
+                f"{module_parallelism.batch_parallel_size}, but its sample group has size {dp_pg.size()}."
             )
         return dp_pg.rank(), dp_pg.size(), needs_data
     # All data-loading ranks use the same sampler settings so they load identical global

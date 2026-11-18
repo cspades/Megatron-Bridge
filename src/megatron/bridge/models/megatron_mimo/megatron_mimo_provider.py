@@ -31,6 +31,7 @@ from megatron.core.utils import get_model_config, set_default_log_ranks
 from megatron.bridge.models.megatron_mimo.megatron_mimo_builder import (
     EXPERT_VIEW_NAME,
     build_hypercomm_grids,
+    dense_process_group_dims,
     is_pp_first_stage,
     is_pp_last_stage,
     populate_embedding_and_position_groups,
@@ -242,10 +243,16 @@ class MegatronMIMOProvider(ModelProviderMixin[MimoModel]):
         if language_parallelism is None:
             return
 
+        sequence_shards = language_parallelism.gtp_remat_num_sequence_shards
+        sequence_parallel = getattr(standard_provider, "sequence_parallel", False)
+        if sequence_shards > 1 and language_parallelism.tensor_model_parallel_size > 1 and not sequence_parallel:
+            raise ValueError("GTP sequence sharding with TP > 1 requires sequence_parallel=True.")
+        sp_size = language_parallelism.tensor_model_parallel_size if sequence_parallel else 1
         for attr, value in (
             ("tensor_model_parallel_size", language_parallelism.tensor_model_parallel_size),
             ("pipeline_model_parallel_size", language_parallelism.pipeline_model_parallel_size),
-            ("context_parallel_size", language_parallelism.context_parallel_size),
+            ("context_parallel_size", language_parallelism.runtime_context_parallel_size),
+            ("tensor_parallel_num_sequence_shards", sp_size * sequence_shards),
             ("expert_model_parallel_size", language_parallelism.expert_model_parallel_size),
             ("expert_tensor_parallel_size", language_parallelism.expert_tensor_parallel_size),
             ("gtp_weight_remat_size", language_parallelism.gtp_weight_remat_size),
@@ -371,33 +378,27 @@ class MegatronMIMOProvider(ModelProviderMixin[MimoModel]):
             if grid.is_current_rank_in_grid():
                 first_stage = is_pp_first_stage(pp_group)
                 last_stage = is_pp_last_stage(pp_group)
-                dp_cp_group = grid.get_pg(["dp", "cp"])
+                dense_groups = {
+                    name: grid.get_pg(dims, view=view)
+                    for name, (dims, view) in dense_process_group_dims(
+                        "gtp_remat_sequence_shards" in grid.dim_names
+                    ).items()
+                }
                 expt_dp_group = grid.get_pg(["expt_dp"], view=EXPERT_VIEW_NAME)
                 tp_ep_pp_group = grid.get_pg(["expt_tp", "ep", "pp"], view=EXPERT_VIEW_NAME)
 
                 pg_collections[module_name] = ProcessGroupCollection(
-                    tp=grid.get_pg(["tp"]),
-                    dp=grid.get_pg(["dp"]),
-                    pp=pp_group,
-                    cp=grid.get_pg(["cp"]),
+                    **dense_groups,
                     ep=grid.get_pg(["ep"], view=EXPERT_VIEW_NAME),
                     expt_tp=grid.get_pg(["expt_tp"], view=EXPERT_VIEW_NAME),
                     expt_dp=expt_dp_group,
-                    dp_cp=dp_cp_group,
-                    intra_dp_cp=dp_cp_group,
-                    tp_cp=grid.get_pg(["tp", "cp"]),
-                    tp_dp_cp=grid.get_pg(["tp", "gtp_remat", "dp", "cp"]),
-                    mp=grid.get_pg(["tp", "gtp_remat", "pp"]),
+                    intra_dp_cp=dense_groups["dp_cp"],
                     tp_ep=grid.get_pg(["expt_tp", "ep"], view=EXPERT_VIEW_NAME),
                     tp_ep_pp=tp_ep_pp_group,
                     intra_expt_dp=expt_dp_group,
-                    intra_dist_opt=grid.get_pg(["tp", "cp", "gtp_remat", "dp", "pp"]),
                     pos_embd=pos_embd_pg if first_stage else None,
                     embd=embd_pg if (first_stage or last_stage) else None,
-                    gtp_remat=grid.get_pg(["gtp_remat"]),
                     expt_gtp_remat=grid.get_pg(["expt_gtp_remat"], view=EXPERT_VIEW_NAME),
-                    dp_gtp_remat=grid.get_pg(["gtp_remat", "dp"]),
-                    dp_cp_gtp_remat=grid.get_pg(["gtp_remat", "dp", "cp"]),
                     expt_dp_gtp_remat=grid.get_pg(["expt_gtp_remat", "expt_dp"], view=EXPERT_VIEW_NAME),
                     tp_ep_pp_with_egtp_remat=grid.get_pg(
                         ["expt_tp", "ep", "expt_gtp_remat", "pp"], view=EXPERT_VIEW_NAME
@@ -837,6 +838,11 @@ def _align_component_config_parallelism(config: object, pg_collection: ProcessGr
     tp_group = getattr(pg_collection, "tp", None)
     if tp_group is not None and hasattr(config, "tensor_model_parallel_size"):
         config.tensor_model_parallel_size = tp_group.size()
+    cp_group = getattr(pg_collection, "cp", None)
+    if hasattr(config, "context_parallel_size"):
+        config.context_parallel_size = cp_group.size() if cp_group is not None else 1
+    if hasattr(config, "tensor_parallel_num_sequence_shards"):
+        config.tensor_parallel_num_sequence_shards = None
     for attr in (
         "expert_model_parallel_size",
         "expert_tensor_parallel_size",

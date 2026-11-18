@@ -80,26 +80,26 @@ def build_megatron_mimo_data_loaders(
             "MegatronMIMOProvider._grids is None. Ensure build_model() is called before building data loaders."
         )
 
-    # Validate that micro_batch_size is divisible by every module's DP size.
+    # Validate that micro_batch_size is divisible by every module's sample-lane count.
     # slice_batch_for_megatron_mimo divides the micro-batch contiguously by the module's
     # DP size in forward_step; a non-divisible MBS would leave a remainder.
     micro_batch_size = cfg.train.micro_batch_size
     for mod_name, mod_cfg in cfg.model.megatron_mimo_parallelism_config.module_parallelisms.items():
-        dp = mod_cfg.data_parallel_size
+        dp = mod_cfg.batch_parallel_size
         if micro_batch_size % dp != 0:
             raise ValueError(
                 f"micro_batch_size ({micro_batch_size}) must be divisible by "
-                f"data_parallel_size ({dp}) of module '{mod_name}'. "
+                f"batch_parallel_size ({dp}) of module '{mod_name}'. "
                 f"slice_batch_for_megatron_mimo requires an evenly divisible micro-batch."
             )
 
     eval_micro_batch_size = cfg.validation.eval_micro_batch_size
     for mod_name, mod_cfg in cfg.model.megatron_mimo_parallelism_config.module_parallelisms.items():
-        dp = mod_cfg.data_parallel_size
+        dp = mod_cfg.batch_parallel_size
         if eval_micro_batch_size % dp != 0:
             raise ValueError(
                 f"eval_micro_batch_size ({eval_micro_batch_size}) must be divisible by "
-                f"data_parallel_size ({dp}) of module '{mod_name}'. "
+                f"batch_parallel_size ({dp}) of module '{mod_name}'. "
                 "slice_batch_for_megatron_mimo requires an evenly divisible micro-batch."
             )
 
@@ -145,7 +145,7 @@ def build_megatron_mimo_data_loaders(
             # Shard reads on the canonical grid (LCM of the module DP sizes) so every
             # module materializes the same ordered global micro-batch under any sampler.
             module_dps = [
-                p.data_parallel_size for p in cfg.model.megatron_mimo_parallelism_config.module_parallelisms.values()
+                p.batch_parallel_size for p in cfg.model.megatron_mimo_parallelism_config.module_parallelisms.values()
             ]
             return build_canonical_mimo_data_loader(
                 dataset,

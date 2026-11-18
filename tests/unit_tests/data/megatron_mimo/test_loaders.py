@@ -129,7 +129,7 @@ def _patch_happy_path_dependencies(monkeypatch):
 def _make_happy_cfg(micro_batch_size: int = 3):
     fake_grids = {"llm": object()}
     fake_parallelism_config = SimpleNamespace(
-        module_parallelisms={"llm": SimpleNamespace(data_parallel_size=1)},
+        module_parallelisms={"llm": SimpleNamespace(data_parallel_size=1, batch_parallel_size=1)},
     )
     return SimpleNamespace(
         model=FakeMegatronMIMOProvider(megatron_mimo_parallelism_config=fake_parallelism_config, grids=fake_grids),
@@ -278,7 +278,7 @@ def _make_real_loader_cfg(monkeypatch, *, micro_batch_size: int, sampler_dp_rank
         lambda *args, **kwargs: None,
     )
     parallelism_config = SimpleNamespace(
-        module_parallelisms={"llm": SimpleNamespace(data_parallel_size=1)},
+        module_parallelisms={"llm": SimpleNamespace(data_parallel_size=1, batch_parallel_size=1)},
     )
     return SimpleNamespace(
         model=FakeMegatronMIMOProvider(megatron_mimo_parallelism_config=parallelism_config, grids={"llm": object()}),
@@ -404,7 +404,7 @@ def test_build_megatron_mimo_data_loaders_skips_non_data_ranks(monkeypatch):
     cfg = SimpleNamespace(
         model=FakeMegatronMIMOProvider(
             megatron_mimo_parallelism_config=SimpleNamespace(
-                module_parallelisms={"llm": SimpleNamespace(data_parallel_size=1)},
+                module_parallelisms={"llm": SimpleNamespace(data_parallel_size=1, batch_parallel_size=1)},
             ),
             grids={"llm": object()},
         ),
@@ -450,8 +450,8 @@ def test_scalable_dp_loader_shards_on_canonical_grid_end_to_end(monkeypatch):
     cfg = _make_real_loader_cfg(monkeypatch, micro_batch_size=micro_batch_size, sampler_dp_rank=1, sampler_dp_size=3)
     cfg.model.megatron_mimo_parallelism_config = SimpleNamespace(
         module_parallelisms={
-            "vision": SimpleNamespace(data_parallel_size=2),
-            "llm": SimpleNamespace(data_parallel_size=3),
+            "vision": SimpleNamespace(data_parallel_size=2, batch_parallel_size=2),
+            "llm": SimpleNamespace(data_parallel_size=3, batch_parallel_size=3),
         }
     )
     cfg.dataset = SimpleNamespace(megatron_mimo_scalable_dp=True)
@@ -483,3 +483,53 @@ def test_scalable_dp_loader_shards_on_canonical_grid_end_to_end(monkeypatch):
         data_sharding=True,
     )
     assert first_batch == next(iter(reference))
+
+
+@pytest.mark.unit
+def test_gtp_sample_lanes_define_canonical_sampler_grid(monkeypatch):
+    """Residual DP must not shrink the canonical sampler's independent sample grid."""
+    from megatron.bridge.models.megatron_mimo.megatron_mimo_config import ModuleParallelismConfig
+
+    cfg = _make_real_loader_cfg(monkeypatch, micro_batch_size=8, sampler_dp_rank=1, sampler_dp_size=4)
+    cfg.model.megatron_mimo_parallelism_config = SimpleNamespace(
+        module_parallelisms={
+            "vision": ModuleParallelismConfig(data_parallel_size=2),
+            "language": ModuleParallelismConfig(
+                data_parallel_size=1,
+                gtp_weight_remat_size=8,
+                gtp_remat_num_sequence_shards=2,
+            ),
+        }
+    )
+    cfg.dataset = SimpleNamespace(megatron_mimo_scalable_dp=True)
+    provider = IndexDatasetProvider(train_size=32)
+    train, _, _ = build_megatron_mimo_data_loaders(
+        cfg,
+        TrainState(),
+        provider,
+        train_samples=32,
+        valid_samples=0,
+        test_samples=0,
+    )
+    assert next(iter(train)) == [2, 3]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("train_mbs,eval_mbs", [(2, 8), (8, 2)])
+def test_gtp_sample_lanes_validate_microbatch_divisibility(monkeypatch, train_mbs, eval_mbs):
+    from megatron.bridge.models.megatron_mimo.megatron_mimo_config import ModuleParallelismConfig
+
+    _patch_happy_path_dependencies(monkeypatch)
+    cfg = _make_happy_cfg(micro_batch_size=train_mbs)
+    cfg.validation.eval_micro_batch_size = eval_mbs
+    cfg.model.megatron_mimo_parallelism_config = SimpleNamespace(
+        module_parallelisms={
+            "language": ModuleParallelismConfig(
+                data_parallel_size=1,
+                gtp_weight_remat_size=8,
+                gtp_remat_num_sequence_shards=2,
+            ),
+        }
+    )
+    with pytest.raises(ValueError, match="batch_parallel_size"):
+        build_megatron_mimo_data_loaders(cfg, None, FakeProvider(), train_samples=16, valid_samples=8, test_samples=0)

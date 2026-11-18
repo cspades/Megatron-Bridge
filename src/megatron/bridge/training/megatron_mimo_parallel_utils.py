@@ -38,13 +38,15 @@ logger = logging.getLogger(__name__)
 
 
 def _get_dp_size_from_grid(grid: "HyperCommGrid") -> int:
-    """Get the DP dimension size from a grid's shape metadata.
+    """Get independent sample lanes from a grid's token dimensions.
 
     Uses grid.shape / grid.dim_names rather than process groups so that
     it works on ALL ranks, including those outside the grid.
     """
-    dp_idx = grid.dim_names.index("dp")
-    return grid.shape[dp_idx]
+    size = grid.shape[grid.dim_names.index("dp")]
+    if "gtp_remat" in grid.dim_names:
+        size *= grid.shape[grid.dim_names.index("gtp_remat")]
+    return size
 
 
 def unwrap_megatron_mimo_model(model) -> MimoModel:

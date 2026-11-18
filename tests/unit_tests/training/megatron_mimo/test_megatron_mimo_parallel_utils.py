@@ -11,6 +11,22 @@ import torch
 MODULE = "megatron.bridge.training.megatron_mimo_parallel_utils"
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "dims,shape,expected",
+    [
+        (["tp", "cp", "dp", "pp"], [1, 4, 2, 1], 2),
+        (["tp", "cp", "gtp_remat", "dp", "pp"], [1, 4, 2, 2, 1], 4),
+        (["tp", "gtp_remat_sequence_shards", "gtp_remat", "cp", "dp", "pp"], [1, 2, 2, 4, 2, 1], 4),
+        (["tp", "gtp_remat_sequence_shards", "gtp_remat", "cp", "dp", "pp"], [1, 8, 1, 8, 32, 1], 32),
+    ],
+)
+def test_gradient_normalization_counts_batch_partitions(dims, shape, expected):
+    from megatron.bridge.training.megatron_mimo_parallel_utils import _get_dp_size_from_grid
+
+    assert _get_dp_size_from_grid(types.SimpleNamespace(dim_names=dims, shape=shape)) == expected
+
+
 class TestIsCurrentRankInGrid:
     """Test cases for is_current_rank_in_grid()."""
 
