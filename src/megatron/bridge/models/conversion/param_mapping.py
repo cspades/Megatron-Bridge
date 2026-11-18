@@ -3496,12 +3496,17 @@ class FusedExpertMapping(AutoMapping):
         return self.hf_param
 
     def local_hf_param_specs(self, global_param_name: Optional[str] = None) -> tuple[LocalHFParamSpec, ...]:
-        """Describe this local expert as a canonical per-expert HF weight."""
+        """Describe this local expert as a canonical per-expert HF weight.
+
+        The stacked HF name keeps its projection leaf, so ``experts.down_proj``
+        yields ``experts.<i>.down_proj.weight`` and a non-gated
+        ``experts.up_proj`` yields ``experts.<i>.up_proj.weight``.
+        """
         if self.permute_dims is not None or self.transpose_on_export:
             return ()
         expert_idx = extract_expert_number_from_param(global_param_name or self.megatron_param)
-        prefix = self.hf_param.removesuffix(".weight").removesuffix(".down_proj")
-        return (LocalHFParamSpec(f"{prefix}.{expert_idx}.down_proj.weight"),)
+        prefix, _, projection = self.hf_param.removesuffix(".weight").rpartition(".")
+        return (LocalHFParamSpec(f"{prefix}.{expert_idx}.{projection}.weight"),)
 
     def local_mxfp8_params(
         self,
@@ -3511,15 +3516,17 @@ class FusedExpertMapping(AutoMapping):
         global_param_name: str,
         megatron_module: nn.Module,
     ) -> tuple[LocalMXFP8Param, ...]:
-        """Project one local native MXFP8 FC2 expert without gathering."""
+        """Project one local native MXFP8 expert (non-gated FC1 or FC2) without gathering."""
         if self.permute_dims is not None or self.transpose_on_export:
             raise ValueError(f"{global_param_name}: native MXFP8 export does not support mapping transforms")
         if megatron_module is None or _module_uses_fsdp(megatron_module):
             raise ValueError(f"{global_param_name}: native MXFP8 export does not support DTensor/FSDP parameters")
         _validate_native_mxfp8_pair(weight, weight_scale, global_param_name)
 
+        # Expert TP splits FC1 (column-parallel) by output rows and FC2 (row-parallel) by input columns.
+        shard_dim = 0 if ".linear_fc1." in self.megatron_param else 1
         global_weight_shape = list(weight.shape)
-        global_weight_shape[1] *= self.tp_size
+        global_weight_shape[shard_dim] *= self.tp_size
         return (
             LocalMXFP8Param(
                 name=self.local_hf_param_specs(global_param_name)[0].name,
@@ -3527,7 +3534,7 @@ class FusedExpertMapping(AutoMapping):
                 weight_scale=weight_scale,
                 global_weight_shape=torch.Size(global_weight_shape),
                 shard_group="etp",
-                shard_dim=1,
+                shard_dim=shard_dim,
             ),
         )
 
