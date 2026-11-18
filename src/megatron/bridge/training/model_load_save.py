@@ -175,6 +175,7 @@ def _get_or_initialize_pg_collection(
             context_parallel_size=model_cfg.context_parallel_size or 1,
             expert_model_parallel_size=model_cfg.expert_model_parallel_size or 1,
             expert_tensor_parallel_size=model_cfg.expert_tensor_parallel_size,
+            gtp_remat_num_sequence_shards=model_cfg.gtp_remat_num_sequence_shards,
             gtp_remat_size=getattr(model_cfg, "gtp_weight_remat_size", 1),
             expert_gtp_remat_size=getattr(model_cfg, "expert_gtp_weight_remat_size", 1),
         )
@@ -530,6 +531,7 @@ def load_megatron_model(
     model_cfg.num_layers_in_first_pipeline_stage = None
     model_cfg.num_layers_in_last_pipeline_stage = None
     model_cfg.context_parallel_size = 1
+    model_cfg.tensor_parallel_num_sequence_shards = None
     model_cfg.expert_model_parallel_size = 1
     model_cfg.expert_tensor_parallel_size = 1
     model_cfg.tensor_parallel_num_weight_shards = None

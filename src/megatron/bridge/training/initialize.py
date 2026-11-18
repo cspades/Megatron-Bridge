@@ -820,6 +820,7 @@ def _initialize_distributed(
             if "hybrid_context_parallel" in _init_mp_params:
                 _optional_kwargs["hybrid_context_parallel"] = model_config.hybrid_context_parallel
             for parameter, attribute in (
+                ("gtp_remat_num_sequence_shards", "gtp_remat_num_sequence_shards"),
                 ("gtp_remat_size", "gtp_weight_remat_size"),
                 ("expert_gtp_remat_size", "expert_gtp_weight_remat_size"),
             ):

@@ -339,6 +339,7 @@ class ModelProviderMixin(abc.ABC, Generic[ModelT]):
         from megatron.bridge.training.gtp import configure_gtp_remat
 
         configure_gtp_remat(self)
+        model_parallel_kwargs.setdefault("gtp_remat_num_sequence_shards", self.gtp_remat_num_sequence_shards)
         model_parallel_kwargs.setdefault("gtp_remat_size", getattr(self, "gtp_weight_remat_size", 1))
         model_parallel_kwargs.setdefault("expert_gtp_remat_size", getattr(self, "expert_gtp_weight_remat_size", 1))
         parallel_state.initialize_model_parallel(
