@@ -965,6 +965,12 @@ def _make_dense_non_hybrid(config: MCoreTransformerConfig) -> None:
         config.experimental_attention_variant = None
     if getattr(config, "ssa_train_indexer_only", False):
         config.ssa_train_indexer_only = False
+    if getattr(config, "ssa_cp_nccl_ub", False):
+        config.ssa_cp_nccl_ub = False
+    if getattr(config, "ssa_cp_overlap_kv_gather", False):
+        config.ssa_cp_overlap_kv_gather = False
+    if getattr(config, "ssa_cp_overlap_backward_rs", False):
+        config.ssa_cp_overlap_backward_rs = False
     if config.recompute_modules is not None:
         decoder_only = {"residual_stream", "shortcut_pre_mlp_layernorm"}
         config.recompute_modules = [module for module in config.recompute_modules if module not in decoder_only]

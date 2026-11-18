@@ -214,10 +214,16 @@ def test_vision_and_projector_configs_stay_dense():
         params_dtype=None,
         experimental_attention_variant="ssa",
         ssa_train_indexer_only=True,
+        ssa_cp_nccl_ub=True,
+        ssa_cp_overlap_kv_gather=True,
+        ssa_cp_overlap_backward_rs=True,
     )
     _make_dense_non_hybrid(config)
     assert config.experimental_attention_variant is None
     assert config.ssa_train_indexer_only is False
+    assert config.ssa_cp_nccl_ub is False
+    assert config.ssa_cp_overlap_kv_gather is False
+    assert config.ssa_cp_overlap_backward_rs is False
 
 
 @requires_ssa
