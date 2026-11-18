@@ -34,6 +34,7 @@ class FakeGrid:
     """Fake HyperCommGrid for testing."""
 
     def __init__(self, rank_offset: int, size: int, dp_rank: int, dp_size: int, pp_rank: int, pp_size: int):
+        self.dim_names = ["dp", "pp"]
         self.rank_offset = rank_offset
         self.size = size
         self._pgs = {
@@ -425,3 +426,86 @@ class TestPatchPackedVisualSlice:
         sliced = slice_batch_for_megatron_mimo(batch, dp_rank=0, dp_size=2)
         enc = sliced["modality_inputs"]["images"]["vision_encoder"]
         assert enc["encoder_meta"] == "fixed-string"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "tp,pp,cp,gtp,sequence_shards,dp",
+    [
+        (1, 1, 1, 4, 1, 1),
+        (1, 1, 1, 4, 2, 1),
+        (1, 1, 2, 4, 2, 2),
+        (2, 2, 2, 4, 2, 1),
+        (1, 1, 1, 4, 4, 2),
+        (1, 1, 2, 1, 1, 2),
+        (1, 1, 1, 1, 1, 1),
+    ],
+)
+def test_gtp_sample_lanes_reach_distinct_batches(monkeypatch, tp, pp, cp, gtp, sequence_shards, dp):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from megatron.core.hyper_comm_grid import HyperCommGrid
+
+    from megatron.bridge.models.megatron_mimo.megatron_mimo_builder import build_hypercomm_grids
+    from megatron.bridge.training.megatron_mimo_step import _get_module_dp_info
+
+    lanes = dp * gtp // sequence_shards
+    encoder_size = 2 * lanes
+    language = ModuleParallelismConfig(
+        tensor_model_parallel_size=tp,
+        pipeline_model_parallel_size=pp,
+        context_parallel_size=cp,
+        gtp_weight_remat_size=gtp,
+        gtp_remat_num_sequence_shards=sequence_shards,
+        data_parallel_size=dp,
+        rank_offset=encoder_size,
+    )
+    cfg = MegatronMIMOParallelismConfig(
+        module_parallelisms={
+            "images": ModuleParallelismConfig(data_parallel_size=encoder_size),
+            "language": language,
+        }
+    )
+    world = encoder_size + tp * pp * cp * gtp * dp
+    monkeypatch.setenv("WORLD_SIZE", str(world))
+    cfg.finalize(world)
+    with patch.object(HyperCommGrid, "create_pg"):
+        grids = build_hypercomm_grids(cfg)
+    current = SimpleNamespace(rank=0)
+    monkeypatch.setattr(dist, "get_rank", lambda: current.rank)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+
+    def group(grid, dims, view=None):
+        ranks = next(r for r in grid.get_rank_enum(dims, view=view) if current.rank in r)
+        return FakePG(ranks.index(current.rank), len(ranks))
+
+    monkeypatch.setattr(HyperCommGrid, "get_pg", group)
+    model = SimpleNamespace(mimo_config=SimpleNamespace(module_to_grid_map=grids))
+    sample_ids = torch.arange(4 * lanes)
+    language_samples, encoder_samples = {}, {}
+    reference = language.gtp_layout.data.get_ranks("dp-gtp_remat")
+    for rank in range(world):
+        current.rank = rank
+        if rank < encoder_size:
+            expected_rank, expected_size = rank, encoder_size
+        else:
+            ranks = next(r for r in reference if rank in r)
+            expected_rank, expected_size = ranks.index(rank), len(ranks)
+        actual_rank, actual_size, needs_data, role = get_megatron_mimo_dp_info(cfg, grids)
+        assert (actual_rank, actual_size, needs_data) == (expected_rank, expected_size, True)
+        assert _get_module_dp_info(model) == (expected_rank, expected_size)
+        assert get_megatron_mimo_sampling_info(cfg, grids) == (0, 1, True)
+        assert get_megatron_mimo_sampling_info(cfg, grids, scalable_dp=True) == (expected_rank, expected_size, True)
+        batch = slice_batch_for_megatron_mimo({"ids": sample_ids}, actual_rank, actual_size)
+        target = encoder_samples if role == "images" else language_samples
+        if actual_rank in target:
+            torch.testing.assert_close(target[actual_rank], batch["ids"])
+        target[actual_rank] = batch["ids"]
+    assert len(language_samples) == lanes
+    assert torch.cat([language_samples[i] for i in range(lanes)]).tolist() == sample_ids.tolist()
+    for lane in range(lanes):
+        torch.testing.assert_close(
+            torch.cat([encoder_samples[2 * lane], encoder_samples[2 * lane + 1]]),
+            language_samples[lane],
+        )

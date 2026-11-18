@@ -973,6 +973,7 @@ def _make_dense_non_hybrid(config: MCoreTransformerConfig) -> None:
 def _make_replicated_single_stage(config: MCoreTransformerConfig) -> None:
     """Keep an encoder/projector config on one pipeline stage, unsharded by CP, SP or GTP."""
     config.sequence_parallel = False
+    config.tensor_parallel_num_sequence_shards = None
     config.context_parallel_size = 1
     config.tp_comm_overlap = False
     config.pipeline_model_parallel_size = 1

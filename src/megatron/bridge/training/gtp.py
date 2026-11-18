@@ -100,7 +100,10 @@ def _validate_checkpoint_weight_topology(
 
 
 def _get_dataloader_process_group(pg_collection: ProcessGroupCollection) -> torch.distributed.ProcessGroup:
-    """Return DP x dense GTP, excluding CP ranks that repeat the same samples."""
+    """Return independent sample lanes, excluding CP and GTP sequence partitions."""
+    data_group = getattr(pg_collection, "dp_gtp_remat", None)
+    if data_group is not None:
+        return data_group
     remat_group = getattr(pg_collection, "gtp_remat", None)
     if remat_group is not None and remat_group.size() > 1:
         return parallel_state.get_data_parallel_group(with_gtp_remat=True)
@@ -192,4 +195,7 @@ def get_data_distribution_group(
         return pg_collection.dp_cp if with_context_parallel else pg_collection.dp
     if with_context_parallel:
         return pg_collection.dp_cp_gtp_remat
+    data_group = getattr(pg_collection, "dp_gtp_remat", None)
+    if data_group is not None:
+        return data_group
     return parallel_state.get_data_parallel_group(with_gtp_remat=True)

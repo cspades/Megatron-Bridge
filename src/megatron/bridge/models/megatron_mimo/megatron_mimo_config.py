@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY
+from megatron.core.tensor_parallel.gtp_parallel_layout import GTPParallelLayout
 
 
 @dataclass
@@ -14,18 +15,26 @@ class ModuleParallelismConfig:
     tensor_model_parallel_size: int = 1
     pipeline_model_parallel_size: int = 1
     context_parallel_size: int = 1
+    """Sequence partitions outside GTP; runtime CP also includes GTP sequence shards."""
     expert_model_parallel_size: int = 1
     expert_tensor_parallel_size: int = 1
-    # Independent weight-shard axes; each dense GTP rank owns a data lane.
+    # Weight shards can process independent samples or partition the same sequence.
     gtp_weight_remat_size: int = 1
     expert_gtp_weight_remat_size: int = 1
     data_parallel_size: Optional[int] = None
     rank_offset: int = 0
+    gtp_remat_num_sequence_shards: int = 1
+    """Sequence partitions within GTP, excluding TP/SP; must divide GTP size."""
+
+    @property
+    def runtime_context_parallel_size(self) -> int:
+        """Total sequence partitions across configured CP and GTP."""
+        return self.context_parallel_size * self.gtp_remat_num_sequence_shards
 
     @property
     def dense_model_parallel_size(self) -> int:
-        """Dense/token model-parallel size: TP * CP * PP."""
-        return self.tensor_model_parallel_size * self.context_parallel_size * self.pipeline_model_parallel_size
+        """Dense/token model-parallel size: TP * runtime CP * PP."""
+        return self.tensor_model_parallel_size * self.runtime_context_parallel_size * self.pipeline_model_parallel_size
 
     @property
     def total_model_parallel_size(self) -> int:
@@ -40,10 +49,23 @@ class ModuleParallelismConfig:
 
     @property
     def batch_parallel_size(self) -> int:
-        """Independent sample lanes: residual DP times dense GTP."""
+        """Independent sample lanes: residual DP times GTP batch shards."""
         if self.data_parallel_size is None:
             raise ValueError("data_parallel_size must be set before accessing batch_parallel_size.")
-        return self.data_parallel_size * self.gtp_weight_remat_size
+        return self.data_parallel_size * self.gtp_weight_remat_size // self.gtp_remat_num_sequence_shards
+
+    @property
+    def gtp_layout(self) -> GTPParallelLayout:
+        """Core's token and weight ownership for this module's rank span."""
+        return GTPParallelLayout(
+            self.total_ranks,
+            self.tensor_model_parallel_size,
+            self.pipeline_model_parallel_size,
+            self.context_parallel_size,
+            self.gtp_weight_remat_size,
+            num_sequence_shards=self.gtp_remat_num_sequence_shards,
+            rank_offset=self.rank_offset,
+        )
 
     @property
     def expert_data_parallel_size(self) -> int:
@@ -66,11 +88,18 @@ class ModuleParallelismConfig:
     def finalize(self, world_size: Optional[int]) -> None:
         """Compute data_parallel_size if unset, and validate parallelism constraints."""
         self._validate_positive_sizes(validate_data_parallel=False)
+        if self.gtp_weight_remat_size % self.gtp_remat_num_sequence_shards:
+            raise ValueError("gtp_remat_num_sequence_shards must divide gtp_weight_remat_size.")
 
         if self.data_parallel_size is None:
             if world_size is None or world_size <= 0:
                 raise ValueError("world_size must be provided to compute data_parallel_size.")
-            dense_span = self.dense_model_parallel_size * self.gtp_weight_remat_size
+            dense_span = (
+                self.tensor_model_parallel_size
+                * self.context_parallel_size
+                * self.pipeline_model_parallel_size
+                * self.gtp_weight_remat_size
+            )
             if world_size % dense_span != 0:
                 raise ValueError(
                     f"world_size ({world_size}) is not divisible by total_model_parallel_size "
@@ -89,6 +118,7 @@ class ModuleParallelismConfig:
             "expert_model_parallel_size",
             "expert_tensor_parallel_size",
             "gtp_weight_remat_size",
+            "gtp_remat_num_sequence_shards",
             "expert_gtp_weight_remat_size",
         )
         if validate_data_parallel:
@@ -105,7 +135,7 @@ class ModuleParallelismConfig:
     def _validate_expert_factorization(self) -> None:
         if self.data_parallel_size is None:
             return
-        dense_token_span = self.tensor_model_parallel_size * self.context_parallel_size * self.batch_parallel_size
+        dense_token_span = self.total_ranks // self.pipeline_model_parallel_size
         expert_span = (
             self.expert_tensor_parallel_size * self.expert_model_parallel_size * self.expert_gtp_weight_remat_size
         )

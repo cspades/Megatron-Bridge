@@ -350,6 +350,16 @@ def test_gtp_uses_full_data_distribution_groups(mock_get_data_parallel_group):
     mock_get_data_parallel_group.assert_called_once_with(with_gtp_remat=True)
 
 
+def test_mimo_data_groups_use_explicit_batch_partitions():
+    """MIMO's GTP sequence partitions share samples and never use the global MPU group."""
+    pg = SimpleNamespace(dp=object(), dp_gtp_remat=object(), dp_cp_gtp_remat=object())
+    with patch("megatron.bridge.training.gtp.parallel_state.get_data_parallel_group") as global_group:
+        assert _get_dataloader_process_group(pg) is pg.dp_gtp_remat
+        assert get_data_distribution_group(pg, _gtp_config()) is pg.dp_gtp_remat
+        assert get_data_distribution_group(pg, _gtp_config(), with_context_parallel=True) is pg.dp_cp_gtp_remat
+    global_group.assert_not_called()
+
+
 @pytest.mark.parametrize("fp32_accumulation", [False, True])
 @pytest.mark.parametrize("nccl_ub", [False, True])
 @patch("megatron.bridge.training.setup.classify_gtp_remat_chains")

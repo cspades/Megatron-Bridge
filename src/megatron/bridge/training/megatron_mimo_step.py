@@ -20,7 +20,10 @@ from megatron.core.models.mimo import MimoModel
 from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY
 from megatron.core.process_groups_config import ProcessGroupCollection
 
-from megatron.bridge.data.megatron_mimo.dp_utils import slice_batch_for_megatron_mimo
+from megatron.bridge.data.megatron_mimo.dp_utils import (
+    get_megatron_mimo_sample_group,
+    slice_batch_for_megatron_mimo,
+)
 from megatron.bridge.data.megatron_mimo.sequence_pack import pack_language_shard
 from megatron.bridge.training.losses import masked_next_token_loss
 from megatron.bridge.training.megatron_mimo_parallel_utils import unwrap_megatron_mimo_model
@@ -74,9 +77,8 @@ def _get_module_dp_info(
     current_rank = _dist.get_rank()
     for _name, grid in grids.items():
         if grid.rank_offset <= current_rank < (grid.rank_offset + grid.size):
-            dp_rank = grid.get_pg(["dp"]).rank()
-            dp_size = grid.get_pg(["dp"]).size()
-            return dp_rank, dp_size
+            sample_group = get_megatron_mimo_sample_group(grid)
+            return sample_group.rank(), sample_group.size()
 
     return 0, 1
 

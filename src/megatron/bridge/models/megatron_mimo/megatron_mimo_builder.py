@@ -13,6 +13,27 @@ if TYPE_CHECKING:
 
 
 EXPERT_VIEW_NAME = "expert"
+WEIGHT_VIEW_NAME = "weights"
+
+
+def dense_process_group_dims(sequence_sharding: bool) -> dict[str, tuple[list[str], str | None]]:
+    """Map process-group fields to token or weight dimensions, matching Core's MIMO layout."""
+    cp = ["cp", "gtp_remat_sequence_shards"] if sequence_sharding else ["cp"]
+    weight_view = WEIGHT_VIEW_NAME if sequence_sharding else None
+    return {
+        "tp": (["tp"], None),
+        "cp": (cp, None),
+        "pp": (["pp"], None),
+        "dp": (["dp"], None),
+        "gtp_remat": (["gtp_remat"], weight_view),
+        "dp_gtp_remat": (["gtp_remat", "dp"], None),
+        "dp_cp_gtp_remat": (["gtp_remat", "dp"] + cp, None),
+        "dp_cp": (["dp"] if sequence_sharding else ["dp", "cp"], weight_view),
+        "tp_cp": (["tp"] + cp, None),
+        "mp": (["tp", "gtp_remat", "pp"], weight_view),
+        "tp_dp_cp": (["tp", "gtp_remat", "dp"] + cp, None),
+        "intra_dist_opt": (["tp"] + cp + ["gtp_remat", "dp", "pp"], None),
+    }
 
 
 def build_hypercomm_grids(
@@ -44,6 +65,7 @@ def build_hypercomm_grids(
 
     grids: Dict[str, HyperCommGrid] = {}
     for module_name, parallelism in megatron_mimo_parallelism_config.module_parallelisms.items():
+        sequence_sharding = parallelism.gtp_remat_num_sequence_shards > 1
         shape = [
             parallelism.tensor_model_parallel_size,
             parallelism.context_parallel_size,
@@ -51,12 +73,35 @@ def build_hypercomm_grids(
             parallelism.data_parallel_size,
             parallelism.pipeline_model_parallel_size,
         ]
+        dim_names = ["tp", "cp", "gtp_remat", "dp", "pp"]
+        if sequence_sharding:
+            shape = [
+                parallelism.tensor_model_parallel_size,
+                parallelism.gtp_remat_num_sequence_shards,
+                parallelism.gtp_weight_remat_size // parallelism.gtp_remat_num_sequence_shards,
+                parallelism.context_parallel_size,
+                parallelism.data_parallel_size,
+                parallelism.pipeline_model_parallel_size,
+            ]
+            dim_names = ["tp", "gtp_remat_sequence_shards", "gtp_remat", "cp", "dp", "pp"]
         grid = HyperCommGrid(
             shape=shape,
-            dim_names=["tp", "cp", "gtp_remat", "dp", "pp"],
+            dim_names=dim_names,
             rank_offset=parallelism.rank_offset,
             backend="nccl",
         )
+        if sequence_sharding:
+            grid.register_view(
+                WEIGHT_VIEW_NAME,
+                shape=[
+                    parallelism.tensor_model_parallel_size,
+                    parallelism.gtp_weight_remat_size,
+                    parallelism.gtp_layout.num_weight_replicas,
+                    parallelism.pipeline_model_parallel_size,
+                ],
+                dim_names=["tp", "gtp_remat", "dp", "pp"],
+                shared_dims=["tp", "pp"],
+            )
         grid.register_view(
             EXPERT_VIEW_NAME,
             shape=[
@@ -70,24 +115,19 @@ def build_hypercomm_grids(
             shared_dims=["pp"],
         )
 
-        # Use MCore NCCL option names, as in the communicator configuration path.
-        # Optimizer/model groups include GTP; the sample-lane groups do not.
-        for dims, name in (
-            (["tp"], "tp"),
-            (["cp"], "cp"),
-            (["pp"], "pp"),
-            (["dp"], "dp"),
-            (["gtp_remat"], "gtp_remat"),
-            (["gtp_remat", "dp"], "gtp_remat_dp"),
-            (["gtp_remat", "dp", "cp"], "gtp_remat_dp_cp"),
-            (["dp", "cp"], "dp_cp"),
-            (["tp", "cp"], "tp_cp"),
-            (["tp", "pp"], None),
-            (["tp", "gtp_remat", "pp"], "mp"),
-            (["tp", "gtp_remat", "dp", "cp"], "tp_dp_cp"),
-            (["tp", "cp", "gtp_remat", "dp", "pp"], "intra_dist_opt_instance"),
-        ):
-            _ = grid.create_pg(dims, pg_options=get_nccl_options(name, nccl_comm_cfgs) if name is not None else None)
+        # The same table creates and retrieves groups so token and weight views cannot drift.
+        nccl_names = {
+            "dp_gtp_remat": "gtp_remat_dp",
+            "dp_cp_gtp_remat": "gtp_remat_dp_cp",
+            "intra_dist_opt": "intra_dist_opt_instance",
+        }
+        for field_name, (dims, view) in dense_process_group_dims(sequence_sharding).items():
+            grid.create_pg(
+                dims,
+                view=view,
+                pg_options=get_nccl_options(nccl_names.get(field_name, field_name), nccl_comm_cfgs),
+            )
+        grid.create_pg(["tp", "pp"], pg_options=None)
 
         for dims, name in (
             (["ep"], "ep"),
