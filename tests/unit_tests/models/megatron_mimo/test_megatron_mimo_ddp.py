@@ -13,7 +13,10 @@ from megatron.bridge.models.megatron_mimo.megatron_mimo_config import (
     MegatronMIMOParallelismConfig,
     ModuleParallelismConfig,
 )
-from megatron.bridge.models.megatron_mimo.megatron_mimo_ddp import wrap_megatron_mimo_model_distributed
+from megatron.bridge.models.megatron_mimo.megatron_mimo_ddp import (
+    _resolve_component_bucket_config,
+    wrap_megatron_mimo_model_distributed,
+)
 
 
 class TestWrapMegatronMIMOModelDistributed:
@@ -74,7 +77,7 @@ class TestWrapMegatronMIMOModelDistributed:
         mock_ddp.return_value = MagicMock()
 
         megatron_mimo_model = self._create_mock_megatron_mimo_model(has_language_model=True)
-        ddp_config = MagicMock()
+        ddp_config = DistributedDataParallelConfig()
         megatron_mimo_parallelism_config = self._create_megatron_mimo_parallelism_config(
             {
                 "language": {"tp": 2, "dp": 2},
@@ -101,7 +104,7 @@ class TestWrapMegatronMIMOModelDistributed:
         megatron_mimo_model = self._create_mock_megatron_mimo_model(has_language_model=True)
         original_lm = megatron_mimo_model.language_model
 
-        ddp_config = MagicMock()
+        ddp_config = DistributedDataParallelConfig()
         megatron_mimo_parallelism_config = self._create_megatron_mimo_parallelism_config(
             {
                 "language": {"tp": 2, "dp": 2},
@@ -355,7 +358,7 @@ class TestWrapMegatronMIMOModelDistributed:
         mock_ddp.return_value = MagicMock()
 
         megatron_mimo_model = self._create_mock_megatron_mimo_model(has_language_model=True)
-        ddp_config = MagicMock()
+        ddp_config = DistributedDataParallelConfig()
         megatron_mimo_parallelism_config = self._create_megatron_mimo_parallelism_config(
             {
                 "language": {"tp": 2, "dp": 2},
@@ -384,7 +387,7 @@ class TestWrapMegatronMIMOModelDistributed:
         original_lm_config = megatron_mimo_model.language_model.config
         original_lm = megatron_mimo_model.language_model
 
-        ddp_config = MagicMock()
+        ddp_config = DistributedDataParallelConfig()
         megatron_mimo_parallelism_config = self._create_megatron_mimo_parallelism_config(
             {
                 "language": {"tp": 2, "dp": 2},
@@ -435,7 +438,7 @@ class TestWrapMegatronMIMOModelDistributed:
 
         wrap_megatron_mimo_model_distributed(
             megatron_mimo_model,
-            MagicMock(),
+            DistributedDataParallelConfig(),
             parallelism,
             {"language": self._create_mock_grid(rank_offset=0, size=1)},
             {"language": MagicMock()},
@@ -461,7 +464,7 @@ class TestWrapMegatronMIMOModelDistributed:
         language_model = megatron_mimo_model.language_model
         images = megatron_mimo_model.modality_submodules["images"]
         # The layout is built even when the config leaves the distributed optimizer off.
-        ddp_config = MagicMock(
+        ddp_config = DistributedDataParallelConfig(
             use_distributed_optimizer=False, bucket_size=1000, num_buckets=None, overlap_grad_reduce=False
         )
         parallelism = self._create_megatron_mimo_parallelism_config({"language": {"dp": 2}, "images": {"dp": 2}})
@@ -502,7 +505,7 @@ class TestWrapMegatronMIMOModelDistributed:
         mock_get_rank.return_value = 0
 
         megatron_mimo_model = self._create_mock_megatron_mimo_model(has_language_model=True, modality_names=["images"])
-        ddp_config = MagicMock(use_distributed_optimizer=False)
+        ddp_config = DistributedDataParallelConfig(use_distributed_optimizer=False)
         parallelism = self._create_megatron_mimo_parallelism_config({"language": {"dp": 2}, "images": {"dp": 2}})
         grids = {
             "language": self._create_mock_grid(rank_offset=0, size=2),
@@ -535,7 +538,7 @@ class TestWrapMegatronMIMOModelDistributed:
         megatron_mimo_model = self._create_mock_megatron_mimo_model(has_language_model=True, modality_names=["images"])
         language_model = megatron_mimo_model.language_model
         images = megatron_mimo_model.modality_submodules["images"]
-        ddp_config = MagicMock(use_distributed_optimizer=False)
+        ddp_config = DistributedDataParallelConfig(use_distributed_optimizer=False)
         parallelism = self._create_megatron_mimo_parallelism_config({"language": {"dp": 2}, "images": {"dp": 2}})
         grids = {
             "language": self._create_mock_grid(rank_offset=0, size=2),
@@ -562,3 +565,180 @@ class TestWrapMegatronMIMOModelDistributed:
         assert [call.kwargs["full_param_layout"] for call in mock_ddp.call_args_list] == [None, None]
         assert [call.kwargs["ddp_config"] for call in mock_ddp.call_args_list] == [ddp_config, ddp_config]
         assert ddp_config.use_distributed_optimizer is False
+
+
+@pytest.mark.parametrize("trainable,frozen,count,expected", [(100, 900, 4, 25), (3, 100, 4, 1), (0, 100, 4, 1)])
+def test_component_bucket_count_excludes_frozen_parameters(trainable, frozen, count, expected):
+    module = torch.nn.Module()
+    module.register_parameter("weight", torch.nn.Parameter(torch.empty(trainable)))
+    module.register_parameter("frozen", torch.nn.Parameter(torch.empty(frozen), requires_grad=False))
+    config = DistributedDataParallelConfig(num_buckets=count, overlap_grad_reduce=True)
+    resolved = _resolve_component_bucket_config(module, config)
+    assert resolved.bucket_size == expected
+    assert resolved.num_buckets is None
+    assert resolved.overlap_grad_reduce is True
+    assert config.bucket_size is None
+    assert config.num_buckets == count
+
+
+def test_component_bucket_count_is_resolved_independently():
+    config = DistributedDataParallelConfig(num_buckets=4)
+    large = torch.nn.Linear(20, 20, bias=False)
+    small = torch.nn.Linear(4, 4, bias=False)
+    assert _resolve_component_bucket_config(large, config).bucket_size == 100
+    assert _resolve_component_bucket_config(small, config).bucket_size == 4
+    assert config.bucket_size is None
+
+
+def test_explicit_component_bucket_size_is_preserved():
+    config = DistributedDataParallelConfig(bucket_size=64)
+    assert _resolve_component_bucket_config(torch.nn.Linear(4, 4), config) is config
+
+
+@pytest.mark.parametrize("layout", [False, True])
+@patch("megatron.core.distributed.DistributedDataParallel")
+@patch("megatron.core.optimizer.layer_wise_optimizer.LayerWiseDistributedOptimizer.compute_full_param_layout")
+@patch("megatron.core.optimizer.layer_wise_optimizer.tag_params_for_buffer_routing")
+def test_bucket_count_reaches_ddp_with_both_layouts(mock_tag, mock_layout, mock_ddp, layout):
+    from megatron.bridge.models.megatron_mimo import megatron_mimo_ddp as wrapping
+
+    model = SimpleNamespace(language_model=torch.nn.Linear(8, 8, bias=False))
+    model.language_model.config = SimpleNamespace(fp16=False, bf16=False)
+    cfg = DistributedDataParallelConfig(num_buckets=4, overlap_grad_reduce=True)
+    pg = MagicMock()
+    groups = {name: MagicMock() for name in ["dp_group", "pp_group", "intra_dp_cp_group", "intra_expt_dp_group"]}
+    groups["pp_group"].rank.return_value = 0
+    pg.setup_process_groups_for_ddp.return_value = groups
+    with patch("megatron.bridge.training.megatron_mimo_parallel_utils.is_current_rank_in_grid", return_value=True):
+        wrapping.wrap_megatron_mimo_model_distributed(
+            model,
+            cfg,
+            MagicMock(),
+            {"language": MagicMock()},
+            {"language": pg},
+            use_layer_wise_distributed_optimizer=True,
+            use_layer_wise_param_layout=layout,
+        )
+    passed = mock_ddp.call_args.kwargs["ddp_config"]
+    assert passed.bucket_size == 16
+    assert passed.num_buckets is None
+    assert cfg.bucket_size is None
+    if layout:
+        assert mock_layout.call_args.args[1] == 16
+    else:
+        mock_layout.assert_not_called()
+
+
+def test_automatic_bucket_policy_does_not_inspect_parameters():
+    module = MagicMock()
+    module.parameters.side_effect = AssertionError("Automatic sizing must remain the DDP caller's policy")
+    config = DistributedDataParallelConfig()
+    assert _resolve_component_bucket_config(module, config) is config
+    module.parameters.assert_not_called()
+
+
+@pytest.mark.parametrize("count", [0, -1])
+def test_component_bucket_count_rejects_invalid_deferred_config(count):
+    config = DistributedDataParallelConfig(num_buckets=4)
+    config.num_buckets = count
+    with pytest.raises(ValueError, match="num_buckets must be greater than 0"):
+        _resolve_component_bucket_config(torch.nn.Linear(4, 4), config)
+    assert config.num_buckets == count
+    assert config.bucket_size is None
+
+
+def test_component_bucket_count_rejects_conflicting_deferred_config():
+    config = DistributedDataParallelConfig(num_buckets=4)
+    config.bucket_size = 16
+    with pytest.raises(ValueError, match="Cannot specify both num_buckets and bucket_size"):
+        _resolve_component_bucket_config(torch.nn.Linear(4, 4), config)
+    assert (config.num_buckets, config.bucket_size) == (4, 16)
+
+
+@pytest.mark.parametrize("layer_wise_optimizer,layout", [(False, False), (False, True), (True, False), (True, True)])
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("bf16", [False, True])
+@patch("megatron.core.distributed.DistributedDataParallel")
+@patch("megatron.core.optimizer.layer_wise_optimizer.LayerWiseDistributedOptimizer.compute_full_param_layout")
+@patch("megatron.core.optimizer.layer_wise_optimizer.tag_params_for_buffer_routing")
+def test_bucket_count_preserves_independent_language_and_encoder_policies(
+    mock_tag, mock_layout, mock_ddp, layer_wise_optimizer, layout, overlap, bf16
+):
+    config = SimpleNamespace(fp16=False, bf16=bf16, virtual_pipeline_model_parallel_size=None)
+    language = torch.nn.Linear(8, 8, bias=False)
+    language.config = config
+    language.register_parameter("frozen", torch.nn.Parameter(torch.ones(100), requires_grad=False))
+    modalities = {}
+    for name, width in [("images", 5), ("audio", 3)]:
+        module = torch.nn.Module()
+        encoder = torch.nn.Linear(width, 4, bias=False)
+        encoder.config = config
+        module.encoders = torch.nn.ModuleDict({"encoder": encoder})
+        module.register_parameter("frozen", torch.nn.Parameter(torch.ones(100), requires_grad=False))
+        modalities[name] = module
+    model = SimpleNamespace(language_model=language, modality_submodules=modalities)
+    cfg = DistributedDataParallelConfig(num_buckets=4, overlap_grad_reduce=overlap, overlap_param_gather=True)
+    names = ["language", "images", "audio"]
+    groups = {name: MagicMock() for name in ["dp_group", "pp_group", "intra_dp_cp_group", "intra_expt_dp_group"]}
+    groups["pp_group"].rank.return_value = 0
+    pgs = {name: MagicMock() for name in names}
+    for pg in pgs.values():
+        pg.setup_process_groups_for_ddp.return_value = groups
+    with patch("megatron.bridge.training.megatron_mimo_parallel_utils.is_current_rank_in_grid", return_value=True):
+        wrap_megatron_mimo_model_distributed(
+            model,
+            cfg,
+            MagicMock(),
+            {name: MagicMock() for name in names},
+            pgs,
+            use_layer_wise_distributed_optimizer=layer_wise_optimizer,
+            use_layer_wise_param_layout=layout,
+        )
+    calls = mock_ddp.call_args_list
+    assert len(calls) == 3
+    configs = [call.kwargs["ddp_config"] for call in calls]
+    assert [component.bucket_size for component in configs] == [16, 5, 3]
+    assert all(component.num_buckets is None for component in configs)
+    assert [component.overlap_grad_reduce for component in configs] == [overlap, False, False]
+    assert [component.overlap_param_gather for component in configs] == [True, False, False]
+    assert all(component is not cfg for component in configs)
+    assert cfg.num_buckets == 4 and cfg.bucket_size is None
+    assert cfg.overlap_grad_reduce == overlap and cfg.overlap_param_gather is True
+    assert cfg.use_distributed_optimizer is False
+    dtype = torch.bfloat16 if bf16 else torch.float32
+    assert all(next(call.kwargs["module"].parameters()).dtype == dtype for call in calls)
+    if layer_wise_optimizer and layout:
+        assert mock_tag.call_count == 3
+        assert mock_layout.call_count == 3
+        assert [call.args[1] for call in mock_layout.call_args_list] == [16 if overlap else None, None, None]
+    else:
+        mock_tag.assert_not_called()
+        mock_layout.assert_not_called()
+
+
+@pytest.mark.parametrize("pipeline_rank", [0, 1])
+@patch("megatron.core.distributed.DistributedDataParallel")
+@patch("megatron.core.optimizer.layer_wise_optimizer.LayerWiseDistributedOptimizer.compute_full_param_layout")
+@patch("megatron.core.optimizer.layer_wise_optimizer.tag_params_for_buffer_routing")
+def test_bucket_count_preserves_later_pipeline_layout_policy(mock_tag, mock_layout, mock_ddp, pipeline_rank):
+    language = torch.nn.Linear(8, 8, bias=False)
+    language.config = SimpleNamespace(fp16=False, bf16=False)
+    model = SimpleNamespace(language_model=language)
+    cfg = DistributedDataParallelConfig(num_buckets=4, overlap_grad_reduce=True)
+    groups = {name: MagicMock() for name in ["dp_group", "pp_group", "intra_dp_cp_group", "intra_expt_dp_group"]}
+    groups["pp_group"].rank.return_value = pipeline_rank
+    pg = MagicMock()
+    pg.setup_process_groups_for_ddp.return_value = groups
+    with patch("megatron.bridge.training.megatron_mimo_parallel_utils.is_current_rank_in_grid", return_value=True):
+        wrap_megatron_mimo_model_distributed(
+            model,
+            cfg,
+            MagicMock(),
+            {"language": MagicMock()},
+            {"language": pg},
+            use_layer_wise_distributed_optimizer=True,
+            use_layer_wise_param_layout=True,
+        )
+    assert mock_layout.call_args.args[1] == (16 if pipeline_rank == 0 else None)
+    assert mock_ddp.call_args.kwargs["ddp_config"].num_buckets is None
+    assert cfg.num_buckets == 4 and cfg.bucket_size is None

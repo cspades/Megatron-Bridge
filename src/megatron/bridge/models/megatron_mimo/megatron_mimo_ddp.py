@@ -45,6 +45,25 @@ def _wrap_mixed_precision(
     return wrapper(config, module)
 
 
+def _resolve_component_bucket_config(
+    module: nn.Module,
+    ddp_config: "DistributedDataParallelConfig",
+) -> "DistributedDataParallelConfig":
+    """Resolve a target bucket count without mutating the shared component config."""
+    if ddp_config.num_buckets is None:
+        return ddp_config
+    if ddp_config.bucket_size is not None:
+        raise ValueError("Cannot specify both num_buckets and bucket_size")
+    if ddp_config.num_buckets <= 0:
+        raise ValueError("num_buckets must be greater than 0")
+    trainable_elements = sum(param.numel() for param in module.parameters() if param.requires_grad)
+    return dataclasses.replace(
+        ddp_config,
+        bucket_size=max(1, trainable_elements // ddp_config.num_buckets),
+        num_buckets=None,
+    )
+
+
 def wrap_megatron_mimo_model_distributed(
     megatron_mimo_model: "MimoModel",
     ddp_config: "DistributedDataParallelConfig",
@@ -89,15 +108,14 @@ def wrap_megatron_mimo_model_distributed(
         pg: "ProcessGroupCollection",
         module_ddp_config: "DistributedDataParallelConfig",
     ) -> "DistributedDataParallel":
+        module_ddp_config = _resolve_component_bucket_config(module, module_ddp_config)
         layout = None
         if use_layer_wise_distributed_optimizer and use_layer_wise_param_layout:
             module_ddp_config.use_distributed_optimizer = True
             tag_params_for_buffer_routing([module])
             groups = pg.setup_process_groups_for_ddp(pg, config, module_ddp_config)
             bucket_size = module_ddp_config.bucket_size
-            if module_ddp_config.num_buckets is not None:
-                bucket_size = sum(p.numel() for p in module.parameters()) // module_ddp_config.num_buckets
-            elif bucket_size is None:
+            if bucket_size is None:
                 bucket_size = max(40000000, 1000000 * groups["dp_group"].size())
             if not module_ddp_config.overlap_grad_reduce or groups["pp_group"].rank() > 0:
                 bucket_size = None
