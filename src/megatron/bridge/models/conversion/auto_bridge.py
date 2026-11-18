@@ -2158,6 +2158,7 @@ class AutoBridge(Generic[MegatronModelT]):
                 context_parallel_size=transformer_config.context_parallel_size or 1,
                 expert_model_parallel_size=transformer_config.expert_model_parallel_size or 1,
                 expert_tensor_parallel_size=transformer_config.expert_tensor_parallel_size,
+                gtp_remat_num_sequence_shards=transformer_config.gtp_remat_num_sequence_shards,
                 gtp_remat_size=transformer_config.gtp_weight_remat_size,
                 expert_gtp_remat_size=transformer_config.expert_gtp_weight_remat_size,
             )

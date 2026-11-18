@@ -341,6 +341,7 @@ class TestGetOrInitializePgCollection:
             pipeline_model_parallel_size=1,
             virtual_pipeline_model_parallel_size=None,
             context_parallel_size=1,
+            gtp_remat_num_sequence_shards=1,
             expert_model_parallel_size=1,
             expert_tensor_parallel_size=1,
             gtp_weight_remat_size=2,
@@ -377,6 +378,7 @@ class TestGetOrInitializePgCollection:
             pipeline_model_parallel_size=4,
             virtual_pipeline_model_parallel_size=2,
             context_parallel_size=0,
+            gtp_remat_num_sequence_shards=1,
             expert_model_parallel_size=None,
             expert_tensor_parallel_size=1,
         )
@@ -394,6 +396,7 @@ class TestGetOrInitializePgCollection:
             context_parallel_size=1,
             expert_model_parallel_size=1,
             expert_tensor_parallel_size=1,
+            gtp_remat_num_sequence_shards=1,
             gtp_remat_size=1,
             expert_gtp_remat_size=1,
         )
@@ -948,6 +951,7 @@ class TestLoadMegatronModel:
         mock_model_cfg.bf16 = False
         mock_model_cfg.fp16 = False
         mock_model_cfg.use_cpu_initialization = False
+        mock_model_cfg.gtp_remat_num_sequence_shards = 1
         mock_model_cfg.finalize = Mock()
         mock_builder = Mock()
         mock_builder.build_distributed_models.return_value = [mock_model]

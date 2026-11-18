@@ -43,6 +43,7 @@ class TestProvider(ModelProviderMixin):
         self.virtual_pipeline_model_parallel_size = None
         self.context_parallel_size = 1
         self.sequence_parallel = False
+        self.gtp_remat_num_sequence_shards = 1
 
     def provide(self, pre_process=None, post_process=None) -> MockMegatronModule:
         return MockMegatronModule()
@@ -104,6 +105,7 @@ def test_initialize_model_parallel_forwards_gtp_sizes(provider):
     configure.assert_called_once_with(provider)
     assert initialize.call_args.kwargs["gtp_remat_size"] == 2
     assert initialize.call_args.kwargs["expert_gtp_remat_size"] == 4
+    assert initialize.call_args.kwargs["gtp_remat_num_sequence_shards"] == 1
 
 
 def test_initialize_model_parallel_finalizes_public_gtp_shards():
