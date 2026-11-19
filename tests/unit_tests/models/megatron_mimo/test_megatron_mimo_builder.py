@@ -3,6 +3,8 @@
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from megatron.bridge.models.megatron_mimo.megatron_mimo_builder import EXPERT_VIEW_NAME, build_hypercomm_grids
 from megatron.bridge.models.megatron_mimo.megatron_mimo_config import (
     MegatronMIMOParallelismConfig,
@@ -252,6 +254,35 @@ class TestBuildHypercommGrids:
         options = {tuple(c.args[0]): c.kwargs["pg_options"] for c in mock_grid.create_pg.call_args_list}
         assert (options[("expt_dp",)].config.min_ctas, options[("expt_dp",)].config.max_ctas) == (8, 32)
         assert all(o is None for dims, o in options.items() if dims != ("expt_dp",))
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("sequence_shards, expected_view", [(1, None), (2, "weights")])
+    @patch("megatron.core.optimizer.layer_sharded_a2a.register_a2a_group")
+    @patch("torch.distributed.new_subgroups_by_enumeration")
+    @patch("megatron.core.hyper_comm_grid.HyperCommGrid")
+    def test_build_registers_gtp_remat_a2a_copy(
+        self, mock_grid_class, mock_new_subgroups, mock_register, sequence_shards, expected_view
+    ):
+        """gtp_remat_a2a options create and register a copy of the dense GTP remat group."""
+        mock_grid = MagicMock()
+        mock_grid_class.return_value = mock_grid
+        a2a_group = MagicMock()
+        mock_new_subgroups.return_value = (a2a_group, [a2a_group])
+        megatron_mimo_config = MegatronMIMOParallelismConfig(
+            module_parallelisms={
+                "language": ModuleParallelismConfig(
+                    data_parallel_size=2, gtp_weight_remat_size=2, gtp_remat_num_sequence_shards=sequence_shards
+                )
+            }
+        )
+
+        build_hypercomm_grids(megatron_mimo_config, nccl_comm_cfgs={"gtp_remat_a2a": {"max_ctas": 4}})
+
+        mock_grid.get_rank_enum.assert_called_once_with(["gtp_remat"], view=expected_view)
+        assert mock_new_subgroups.call_args.args[0] is mock_grid.get_rank_enum.return_value
+        assert mock_new_subgroups.call_args.kwargs["pg_options"].config.max_ctas == 4
+        mock_grid.get_pg.assert_called_once_with(["gtp_remat"], view=expected_view)
+        mock_register.assert_called_once_with(mock_grid.get_pg.return_value, a2a_group)
 
     @patch("megatron.core.hyper_comm_grid.HyperCommGrid")
     def test_build_with_rank_offsets(self, mock_grid_class):
