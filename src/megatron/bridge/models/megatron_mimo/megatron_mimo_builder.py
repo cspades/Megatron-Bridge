@@ -121,13 +121,17 @@ def build_hypercomm_grids(
             "dp_cp_gtp_remat": "gtp_remat_dp_cp",
             "intra_dist_opt": "intra_dist_opt_instance",
         }
-        for field_name, (dims, view) in dense_process_group_dims(sequence_sharding).items():
+        dense_group_dims = dense_process_group_dims(sequence_sharding)
+        for field_name, (dims, view) in dense_group_dims.items():
             grid.create_pg(
                 dims,
                 view=view,
                 pg_options=get_nccl_options(nccl_names.get(field_name, field_name), nccl_comm_cfgs),
             )
         grid.create_pg(["tp", "pp"], pg_options=None)
+        if "gtp_remat_a2a" in nccl_comm_cfgs:
+            dims, view = dense_group_dims["gtp_remat"]
+            _create_gtp_remat_a2a_group(grid, nccl_comm_cfgs, dims=dims, view=view)
 
         for dims, name in (
             (["ep"], "ep"),
@@ -144,6 +148,26 @@ def build_hypercomm_grids(
         grids[module_name] = grid
 
     return grids
+
+
+def _create_gtp_remat_a2a_group(
+    grid: "HyperCommGrid", nccl_comm_cfgs: Dict[str, dict], *, dims: list[str], view: str | None
+) -> None:
+    """Create a copy of each dense GTP remat group with the ``gtp_remat_a2a`` NCCL options.
+
+    Layer-sharded Muon routes its all_to_all over the copy (e.g. with fewer CTAs, so NCCL
+    keeps fewer peer buffers). Collective on the default group: call on all ranks.
+    """
+    from megatron.core.optimizer.layer_sharded_a2a import register_a2a_group
+    from megatron.core.parallel_state import get_nccl_options
+
+    a2a_group, _ = dist.new_subgroups_by_enumeration(
+        grid.get_rank_enum(dims, view=view),
+        backend="nccl",
+        pg_options=get_nccl_options("gtp_remat_a2a", nccl_comm_cfgs),
+    )
+    if a2a_group is not None:
+        register_a2a_group(grid.get_pg(dims, view=view), a2a_group)
 
 
 def populate_embedding_and_position_groups(
