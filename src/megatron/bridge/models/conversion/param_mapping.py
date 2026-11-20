@@ -1099,6 +1099,15 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
         # Gather weights from all EP ranks
         if _METADATA_ONLY_CONVERSION.get() and not megatron_weights.is_meta:
             raise ValueError("Metadata conversion requires a meta tensor")
+        if megatron_weights.is_cuda and len(set(gathered_expert_param_names)) == 1:
+            # A fused HF name holds every expert, so its value is the rank-ordered stack. Gather straight
+            # into it: appending one rank at a time with torch.cat recopies the growing stack per rank.
+            local_weights = megatron_weights.contiguous()
+            stacked = torch.empty(
+                (self.ep_size, *local_weights.shape), dtype=local_weights.dtype, device=local_weights.device
+            )
+            torch.distributed.all_gather_into_tensor(stacked, local_weights, group=self.ep_group)
+            return {str(hf_param_name): stacked}
         gathered_weights = [torch.empty_like(megatron_weights) for _ in range(self.ep_size)]
         if not _METADATA_ONLY_CONVERSION.get():
             torch.distributed.all_gather(gathered_weights, megatron_weights, group=self.ep_group)

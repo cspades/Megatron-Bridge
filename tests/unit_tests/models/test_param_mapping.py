@@ -272,6 +272,35 @@ def test_ep_gather_preserves_expert_scale_singleton_dimensions(mock_distributed_
     torch.testing.assert_close(gathered_scale[1], local_scale + 10)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for the stacked EP gather")
+def test_fused_expert_ep_gather_writes_rank_ordered_stack(mock_distributed_env):
+    """A fused expert name is gathered into one rank-ordered stack, not concatenated per rank."""
+    _, mock_dist = mock_distributed_env()
+    mapping = FusedExpertMapping(
+        "decoder.layers.0.mlp.experts.linear_fc2.weight1",
+        "model.layers.0.mlp.experts.down_proj",
+    )
+    mapping.ep_group = SimpleNamespace(size=lambda: 4, rank=lambda: 0)
+
+    def fake_all_gather_into_tensor(output, tensor, group):
+        assert group is mapping.ep_group
+        for rank in range(4):
+            output[rank].copy_(tensor + 10 * rank)
+
+    mock_dist.all_gather_into_tensor.side_effect = fake_all_gather_into_tensor
+    local_weight = torch.arange(6.0, device="cuda").reshape(2, 3)
+
+    result = mapping.gather_from_ep_ranks(
+        local_weight,
+        SimpleNamespace(config=SimpleNamespace(num_moe_experts=8)),
+        "model.layers.0.mlp.experts.down_proj",
+    )
+
+    expected = torch.stack([local_weight + 10 * rank for rank in range(4)])
+    torch.testing.assert_close(result["model.layers.0.mlp.experts.down_proj"], expected, rtol=0, atol=0)
+    mock_dist.all_gather.assert_not_called()
+
+
 def test_ep_scale_gather_preserves_singleton_block_grid_dimensions(mock_distributed_env):
     """Scale gathering must remove only its own staging dimension."""
     mock_mpu, mock_dist = mock_distributed_env()
