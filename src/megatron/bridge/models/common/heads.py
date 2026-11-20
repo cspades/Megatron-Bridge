@@ -83,11 +83,23 @@ class LinearForLastLayer(nn.Linear):
         input_: torch.Tensor,
         weight: torch.Tensor | None = None,
         runtime_gather_output: bool | None = None,
+        *,
+        output_dtype: torch.dtype | None = None,
     ) -> tuple[torch.Tensor, None]:
-        """Run the final projection and return Megatron-style ``(output, bias)``."""
+        """Run the final projection and return Megatron-style ``(output, bias)``.
+
+        Args:
+            input_: Hidden states to project.
+            weight: Compatibility argument for Megatron's output layer calls.
+            runtime_gather_output: Compatibility argument for Megatron's output layer calls.
+            output_dtype: Optional dtype to cast the projection result to. If omitted or
+                ``None``, honor the head's configured ``output_in_fp32`` policy.
+        """
         del weight, runtime_gather_output
         logits = super().forward(self.dropout(input_))
-        if self.output_in_fp32:
+        if output_dtype is not None:
+            logits = logits.to(output_dtype)
+        elif self.output_in_fp32:
             logits = logits.float()
         if self.sequence_parallel:
             logits = tensor_parallel.gather_from_sequence_parallel_region(

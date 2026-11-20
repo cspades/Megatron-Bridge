@@ -943,6 +943,8 @@ def _make_dense_non_hybrid(config: MCoreTransformerConfig) -> None:
     config.fine_grained_offloading_buffer_size_gib = 0.0
     config.offload_modules = []
     config.mtp_num_layers = None
+    if hasattr(config, "mtp_kl_loss_weight"):
+        config.mtp_kl_loss_weight = 0.0
     config.mtp_use_repeated_layer = False
     config.num_moe_experts = None
     config.moe_ffn_hidden_size = None
