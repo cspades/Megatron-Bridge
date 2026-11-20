@@ -132,6 +132,21 @@ def _provider(mtp_depths=0, **overrides):
     )
 
 
+def test_vision_configs_clear_language_mtp_kl_weight():
+    if not hasattr(TransformerConfig, "mtp_kl_loss_weight"):
+        pytest.skip("This Core revision predates MTP KL distillation")
+    language = _provider(mtp_depths=3, mtp_ce_loss_weight=0.5, mtp_kl_loss_weight=1.0)
+
+    vision, projector = language._vision_configs(language)
+
+    for config in (vision, projector):
+        assert config.mtp_num_layers is None
+        assert config.mtp_kl_loss_weight == 0.0
+    assert language.mtp_num_layers == 3
+    assert language.mtp_ce_loss_weight == 0.5
+    assert language.mtp_kl_loss_weight == 1.0
+
+
 def _source(monkeypatch, mtp_depths):
     provider = _provider(mtp_depths)
     config = SimpleNamespace(

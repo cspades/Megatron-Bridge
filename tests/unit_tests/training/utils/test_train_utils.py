@@ -4305,6 +4305,40 @@ def test_linear_for_last_layer_can_preserve_projection_dtype() -> None:
     assert logits.dtype == torch.bfloat16
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("output_in_fp32", "output_dtype", "expected_dtype"),
+    [
+        (True, None, torch.float32),
+        (False, None, torch.bfloat16),
+        (True, torch.bfloat16, torch.bfloat16),
+        (False, torch.float32, torch.float32),
+    ],
+)
+def test_linear_for_last_layer_accepts_megatron_output_dtype(
+    output_in_fp32: bool, output_dtype: torch.dtype | None, expected_dtype: torch.dtype
+) -> None:
+    head = LinearForLastLayer(
+        input_size=2,
+        output_size=1,
+        sequence_parallel=False,
+        output_in_fp32=output_in_fp32,
+    ).to(dtype=torch.bfloat16)
+    with torch.no_grad():
+        head.weight.fill_(2.0)
+
+    logits, bias = head(
+        torch.ones(3, 2, dtype=torch.bfloat16),
+        weight=None,
+        runtime_gather_output=None,
+        output_dtype=output_dtype,
+    )
+
+    assert logits.dtype == expected_dtype
+    assert torch.equal(logits, torch.full((3, 1), 4.0, dtype=expected_dtype))
+    assert bias is None
+
+
 def test_linear_for_last_layer_gathers_sequence_parallel_output(monkeypatch) -> None:
     tp_group = object()
     head = LinearForLastLayer(input_size=2, output_size=1, sequence_parallel=True, tp_group=tp_group)
