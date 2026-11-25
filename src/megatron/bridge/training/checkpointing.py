@@ -1519,6 +1519,9 @@ def save_checkpoint(
                 save_strategy = checkpointing_context["save_strategy"]
                 # Already saved once before - don't need to rerun sharding validation
                 validate_sharding_integrity = not ckpt_cfg.ckpt_assume_constant_structure
+                if not validate_sharding_integrity and hasattr(save_strategy, "validate_access_integrity"):
+                    # A one-rank group caches no distribution, so the wrapper would validate on those ranks only.
+                    save_strategy.validate_access_integrity = False
             else:
                 validate_sharding_integrity = True
                 if ckpt_cfg.ckpt_format == "torch_dist":
@@ -1550,7 +1553,9 @@ def save_checkpoint(
                     )
                     save_strategy = FullyParallelSaveStrategyWrapper(
                         save_strategy,
-                        _checkpoint_dp_cp_group(pg_collection),
+                        _fully_parallel_checkpoint_group(
+                            pg_collection, ckpt_cfg.ckpt_fully_parallel_save_process_group
+                        ),
                         ckpt_cfg.ckpt_assume_constant_structure,
                         **validation_kwargs,
                     )
@@ -3994,6 +3999,7 @@ def _load_non_persistent_base_checkpoint(
     non_persistent_iteration: int,
     checkpointing_context: Optional[dict[str, Any]] = None,
     cfg: Optional[ConfigContainer] = None,
+    is_megatron_mimo: bool = False,
     *,
     pg_collection: ProcessGroupCollection,
 ) -> tuple[dict[str, Any], str, bool, CheckpointType]:
@@ -4020,6 +4026,7 @@ def _load_non_persistent_base_checkpoint(
             non_persistent_iteration,
             False,
             checkpointing_context=checkpointing_context,
+            is_megatron_mimo=is_megatron_mimo,
             pg_collection=pg_collection,
             cfg=cfg,
         )
@@ -4115,11 +4122,12 @@ def _load_global_dist_base_checkpoint(
         if checkpoint_path_override is not None
         else get_checkpoint_name(load_dir, iteration, release)
     )
-    load_strategy = TorchDistLoadShardedStrategy()
+    load_strategy = TorchDistLoadShardedStrategy(cache_metadata=ckpt_cfg.ckpt_assume_constant_structure)
     if ckpt_cfg.fully_parallel_load:
         load_strategy = FullyParallelLoadStrategyWrapper(
             load_strategy,
-            _checkpoint_dp_cp_group(pg_collection),
+            _fully_parallel_checkpoint_group(pg_collection, ckpt_cfg.ckpt_fully_parallel_load_process_group),
+            exchange_algo=ckpt_cfg.ckpt_fully_parallel_load_exchange_algo,
             per_rank_object_load=is_megatron_mimo,
         )
     if checkpointing_context is not None:
@@ -4263,6 +4271,7 @@ def _load_base_checkpoint(
                 non_persistent_iteration,
                 checkpointing_context,
                 cfg=cfg,
+                is_megatron_mimo=is_megatron_mimo,
                 pg_collection=pg_collection,
             )
         else:
@@ -4508,6 +4517,21 @@ def _checkpoint_dp_cp_group(pg_collection: ProcessGroupCollection) -> torch.dist
     ``dp_cp`` whenever GTP is inactive, so the fallback is a no-op in both cases.
     """
     return getattr(pg_collection, "dp_cp_gtp_remat", None) or pg_collection.dp_cp
+
+
+def _fully_parallel_checkpoint_group(
+    pg_collection: ProcessGroupCollection, process_group: str
+) -> torch.distributed.ProcessGroup:
+    """Return the group that distributes fully parallel checkpoint save or load work.
+
+    ``"ep_dp"`` is the expert data-parallel group, as in Megatron-LM. ``"dp"``, and a collection
+    without ``expt_dp``, use the checkpoint DP x CP group. Other strings raise ``ValueError``.
+    """
+    if isinstance(process_group, str) and process_group not in ("dp", "ep_dp"):
+        raise ValueError(f"Invalid fully parallel checkpoint process group: {process_group}")
+    if process_group == "ep_dp" and getattr(pg_collection, "expt_dp", None) is not None:
+        return pg_collection.expt_dp
+    return _checkpoint_dp_cp_group(pg_collection)
 
 
 def _get_train_state_from_state_dict(state_dict: dict[str, Any]) -> TrainState:
