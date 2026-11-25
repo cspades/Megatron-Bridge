@@ -17,6 +17,7 @@ import os
 import pickle
 import tempfile
 from contextlib import ExitStack, contextmanager
+from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,7 +26,7 @@ from unittest.mock import MagicMock, Mock, mock_open, patch
 import numpy as np
 import pytest
 import torch
-from megatron.core.dist_checkpointing.mapping import ShardedTensor
+from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedTensor
 from megatron.core.dist_checkpointing.strategies.torch import (
     TorchDistLoadShardedStrategy,
     TorchDistSaveShardedStrategy,
@@ -1026,6 +1027,59 @@ class TestSaveCheckpoint:
         # Check that the iteration (1000) was written
         written_content = "".join([str(call[0][0]) for call in write_calls if len(call[0]) > 0])
         assert "1000" in written_content, f"Expected '1000' in written content, got: {written_content}"
+
+    def test_fully_parallel_save_uses_ep_dp_group(self, tmp_path, save_checkpoint_fixtures):
+        """ckpt_fully_parallel_save_process_group="ep_dp" distributes the save over expt_dp."""
+        state = save_checkpoint_fixtures["mock_state"]
+        state.cfg.checkpoint.save = str(tmp_path)
+        state.cfg.checkpoint.most_recent_k = -1
+        state.cfg.checkpoint.fully_parallel_save = True
+        state.cfg.checkpoint.ckpt_fully_parallel_save_process_group = "ep_dp"
+        state.cfg.checkpoint.ckpt_assume_constant_structure = False
+        pg_collection = Mock()
+        pg_collection.expt_dp.rank.return_value = 0
+        pg_collection.tp.rank.return_value = 0
+        pg_collection.tp.size.return_value = 1
+        pg_collection.pp.rank.return_value = 0
+        pg_collection.pp.size.return_value = 1
+
+        with (
+            patch(
+                "megatron.bridge.training.checkpointing.dist_checkpointing.save",
+                side_effect=RuntimeError("stop after the save strategy"),
+            ),
+            patch("megatron.bridge.training.checkpointing.FullyParallelSaveStrategyWrapper") as wrapper,
+            patch("megatron.bridge.training.checkpointing.TorchDistSaveShardedStrategy", return_value=Mock()),
+            patch("megatron.bridge.training.checkpointing.get_rng_state", return_value=Mock()),
+            patch("megatron.bridge.training.checkpointing.get_rerun_state_machine") as mock_rerun,
+            patch("megatron.bridge.training.checkpointing._get_model_glu_interleave_sizes", return_value=(None, None)),
+            patch(
+                "megatron.bridge.training.checkpointing.generate_state_dict",
+                return_value={"model": {"weight": Mock()}},
+            ),
+            patch(
+                "megatron.bridge.training.checkpointing.unwrap_model",
+                return_value=save_checkpoint_fixtures["mock_model"],
+            ),
+            patch("megatron.bridge.training.checkpointing.fault_tolerance"),
+            patch("megatron.bridge.training.checkpointing.is_empty_async_queue", return_value=True),
+            patch("megatron.bridge.training.checkpointing.get_rank_safe", return_value=0),
+            patch("megatron.bridge.training.checkpointing.is_last_rank", return_value=False),
+            patch("torch.distributed.is_initialized", return_value=False),
+        ):
+            mock_rerun.return_value.state_dict.return_value = {}
+            with pytest.raises(RuntimeError, match="stop after the save strategy"):
+                save_checkpoint(
+                    state,
+                    save_checkpoint_fixtures["mock_model"],
+                    save_checkpoint_fixtures["mock_optimizer"],
+                    save_checkpoint_fixtures["mock_scheduler"],
+                    1000000,
+                    checkpointing_context={},
+                    pg_collection=pg_collection,
+                )
+
+        assert wrapper.call_args.args[1] is pg_collection.expt_dp
 
     def test_cpu_torch_dist_strategy_roundtrip_without_cuda(self, tmp_path):
         """CPU checkpoint conversion must save and reload real tensor values."""
@@ -5222,7 +5276,7 @@ class TestCheckpointPathOverride:
         )
 
         assert checkpoint_name == "/direct/iter_0001000"
-        mock_strategy_cls.assert_called_once_with()
+        mock_strategy_cls.assert_called_once_with(cache_metadata=False)
         mock_dist_ckpt.load.assert_called_once()
         load_call_args = mock_dist_ckpt.load.call_args
         assert load_call_args[0][1] == "/direct/iter_0001000"
@@ -6877,6 +6931,116 @@ class TestCheckpointDpCpGroup:
             pg_collection.dp_cp_gtp_remat = None
 
         assert _checkpoint_dp_cp_group(pg_collection) is pg_collection.dp_cp
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "process_group,has_expt_dp,expected_group",
+    [("dp", True, "dp_cp_gtp_remat"), ("ep_dp", True, "expt_dp"), ("ep_dp", False, "dp_cp_gtp_remat")],
+)
+def test_global_checkpoint_load_honors_fully_parallel_settings(
+    process_group: str, has_expt_dp: bool, expected_group: str
+) -> None:
+    """Fully parallel load uses the configured group, exchange algorithm and metadata cache."""
+    from megatron.bridge.training.checkpointing import _load_global_dist_base_checkpoint
+
+    cfg = CheckpointConfig(
+        ckpt_format="torch_dist",
+        fully_parallel_load=True,
+        ckpt_fully_parallel_load_process_group=process_group,
+        ckpt_fully_parallel_load_exchange_algo="gather_rounds",
+        ckpt_assume_constant_structure=True,
+    )
+    pg_collection = Mock()
+    if not has_expt_dp:
+        pg_collection.expt_dp = None
+    with (
+        patch("megatron.bridge.training.checkpointing.TorchDistLoadShardedStrategy") as strategy,
+        patch("megatron.bridge.training.checkpointing.FullyParallelLoadStrategyWrapper") as wrapper,
+        patch("megatron.bridge.training.checkpointing.dist_checkpointing.load", return_value={}),
+    ):
+        _load_global_dist_base_checkpoint(
+            "checkpoints", cfg, False, {"model": {}}, 1, False, pg_collection=pg_collection
+        )
+    strategy.assert_called_once_with(cache_metadata=True)
+    wrapper.assert_called_once_with(
+        strategy.return_value,
+        getattr(pg_collection, expected_group),
+        exchange_algo="gather_rounds",
+        per_rank_object_load=False,
+    )
+
+
+@pytest.mark.unit
+def test_fully_parallel_checkpoint_group_rejects_unknown_name() -> None:
+    """A misspelled group name fails instead of silently using the dp group."""
+    from megatron.bridge.training.checkpointing import _fully_parallel_checkpoint_group
+
+    with pytest.raises(ValueError, match="ep-dp"):
+        _fully_parallel_checkpoint_group(Mock(), "ep-dp")
+
+
+def _mixed_ep_dp_groups_worker(rank: int, rendezvous: str, save_dir: str) -> None:
+    torch.distributed.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=4, timeout=timedelta(seconds=30)
+    )
+    try:
+        groups = [torch.distributed.new_group(ranks) for ranks in ([0], [1], [2, 3])]
+        one_rank = Mock(rank=Mock(return_value=0), size=Mock(return_value=1))
+        pg = Mock(
+            expt_dp=groups[min(rank, 2)], dp_cp_gtp_remat=torch.distributed.group.WORLD, tp=one_rank, pp=one_rank
+        )
+        ckpt_cfg = CheckpointConfig(
+            save=save_dir,
+            ckpt_format="torch_dist",
+            save_rng=False,
+            non_persistent_ckpt_type="global",
+            fully_parallel_save=True,
+            fully_parallel_load=True,
+            ckpt_assume_constant_structure=True,
+            ckpt_fully_parallel_save_process_group="ep_dp",
+            ckpt_fully_parallel_load_process_group="ep_dp",
+        )
+        state = Mock(train_state=TrainState(), wandb_logger=None, mlflow_logger=None, comet_logger=None)
+        state.cfg = Mock(checkpoint=ckpt_cfg, model=Mock(spec=[]), ft=None, peft=None, dataset=None, ddp=None)
+
+        def sharded_state_dict():
+            return {
+                "w": ShardedTensor.from_rank_offsets("w", torch.arange(4.0), replica_id=rank),
+                "o": ShardedObject("o", 7, (1,), (0,), replica_id=rank),
+            }
+
+        context = {}
+        for step in (1, 2):
+            state.train_state.step = step
+            save_checkpoint(
+                state,
+                [],
+                None,
+                None,
+                0,
+                context,
+                non_persistent_ckpt=True,
+                prebuilt_state_dict=sharded_state_dict(),
+                pg_collection=pg,
+            )
+        loaded, _, _, _ = _load_base_checkpoint(
+            save_dir, ckpt_cfg, sharded_state_dict=sharded_state_dict(), is_megatron_mimo=True, pg_collection=pg
+        )
+        assert torch.equal(loaded["w"], torch.arange(4.0)) and loaded["o"] == 7
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.run_only_on("gpu")
+def test_mixed_size_ep_dp_groups_save_twice_and_load(tmp_path):
+    """One-rank ep_dp groups next to a two-rank group: the second save and the non-persistent load finish."""
+    torch.multiprocessing.spawn(
+        _mixed_ep_dp_groups_worker,
+        args=(f"file://{tmp_path}/rendezvous", str(tmp_path / "checkpoints")),
+        nprocs=4,
+        join=True,
+    )
 
 
 @pytest.mark.parametrize("versions", [(3.0, 3.1), (3.1, 3.0)])
